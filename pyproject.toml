@@ -3,7 +3,7 @@ name = "thermopro-tp25-ble"
 version = "0.1.1"
 description = "Thermopro TP25 BLE Library"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [{name = "kwood1992"}]
 license = "Apache-2.0"
 classifiers = []
@@ -26,4 +26,12 @@ CI = "https://github.com/kwood1992/thermopro-tp25-ble/actions"
 
 
 [project.optional-dependencies]
-test = ["pytest"]
+test = ["pytest", "pytest-asyncio", "pytest-cov"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+addopts = ["-m", "not hardware"]
+markers = [
+    "hardware: requires a real TP25 hub in range; never run in CI (see docs/testing.md)",
+]
