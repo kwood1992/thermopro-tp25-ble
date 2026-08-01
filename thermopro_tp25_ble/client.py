@@ -60,6 +60,33 @@ def _decode_bcd(pair: bytes) -> int | None:
 
 
 def decode_packet(data: bytes) -> tuple[list[int | None], int | None]:
+    """This needs to be expanded on for the different notifications.
+
+    Some of this are just guesses (marked with '??')
+    
+    Temps: 300f5c0c000300ffffffffffffffffffffa00140
+        Type??: 300f5c0c00
+        Probe 1: 0300
+        Probe 2: ffff
+        Probe 3: ffff
+        Probe 4: ffff
+        Unknown??: ffffffffa001
+        Checksum: 40
+    
+    Change probe profile response (Ambient): 23020182a8990588ea0000190020480000200200 (write request 2306018218990588ea)
+        Type??: 2302
+        Probe Index: 01
+        Type??: 82 (Ambient)
+        Partial request data: a8990588ea
+        Junk (discard)??: 0000190020480000200200
+    
+    Change probe profile response (Target Temp): 2302010a305000008d0000190020480000200200 (write request 2306010a095000008d)
+        Type??: 2302
+        Probe Index: 01
+        Type??: 0a (Target temp)
+        Partial request data (but not exact??): 305000008d
+        Junk (discard)??: 0000190020480000200200
+    """
     offset = 5
     temps: list[int | None] = []
 
@@ -68,8 +95,13 @@ def decode_packet(data: bytes) -> tuple[list[int | None], int | None]:
         offset += 2
         temps.append(round(raw / 10) if raw else None)
 
-    battery = data[-3] if len(data) >= 3 else None
+    battery = data[-3] if len(data) >= 3 else None # This is clearly wrong, don't have a lab bench powersupply to know how battery status / level is reported
     return temps, battery
+
+def compute_checksum(data: bytes) -> bytes:
+    """Checksum is mod256 of sum of all bytes in the data structure."""
+    checksum = sum(data) & 0xFF
+    return bytes([checksum])
 
 class ThermoProTP25:
     """Async BLE client for ThermoPro TP25 BBQ Thermometers."""
@@ -128,12 +160,11 @@ class ThermoProTP25:
         """Register update callback."""
         self._callbacks.add(callback)
 
-    def remove_callback(
-        self,
-        callback: Callable[[bool, list[ProbeReading], BatteryReading], None],
-    ) -> None:
-        """Register update callback."""
-        self._callbacks.discard(callback)
+        def _unsub() -> None:
+            """Unsubscribe to callback."""
+            self._callbacks.discard(callback)
+        
+        return _unsub
 
     def _notification_handler(self, _: int, data: bytearray) -> None:
         temps, battery_level = decode_packet(bytes(data))
@@ -174,6 +205,7 @@ class ThermoProTP25:
     async def disconnect(self) -> None:
         """Disconnect the BLE client."""
         if self._client.is_connected:
+            self._connected = False
             await self._client.disconnect()
 
     async def _retry_connect_loop(self) -> None:
