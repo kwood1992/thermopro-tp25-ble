@@ -48,7 +48,11 @@ class TestBCD:
 class TestChecksum:
     """The checksum rule, verified against all 639 framed PDUs in the captures.
 
-    Two rules, not one -- discovered while writing these tests:
+    Written as two rules, later found to be one: byte 1 is the payload length, so the
+    checksum always sits at ``payload_length + 2``. See ``TestFraming`` in
+    ``test_probe_config.py``. Both special cases are kept here because they are the
+    forms the rest of the library actually uses.
+
 
     * Outbound commands carry the checksum in the **last** byte, over everything before
       it. True for all 59 writes across all seven opcodes.

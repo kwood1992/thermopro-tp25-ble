@@ -28,8 +28,9 @@ class ProbeMode(Enum):
     NONE      # wire 0x00
 ```
 
-Wire values are as observed in the handshake frames; the encoding is confirmed in
-[Decode the probe-configuration command family](https://github.com/kwood1992/thermopro-tp25-ble/issues/5).
+Wire values confirmed against all 32 captured `0x23` writes — see
+[`docs/protocol/probe-config.md`](protocol/probe-config.md). The byte is the *kind* of
+profile, not a preset id: two different app presets both wrote `0x0a`.
 
 ### `TemperatureUnit`
 
@@ -254,8 +255,19 @@ this, a dropped write is indistinguishable from a successful one — which matte
 on reconnect, where a silently failed re-push would leave the hub misconfigured with
 nothing to show for it.
 
-Payload encoding for `set_probe_config` is not yet decoded; see
-[Decode the probe-configuration command family](https://github.com/kwood1992/thermopro-tp25-ble/issues/5).
+Payload encoding for `set_probe_config` is decoded and implemented in
+`thermopro_tp25_ble/protocol.py` — see
+[`docs/protocol/probe-config.md`](protocol/probe-config.md). Two caveats land on this
+contract:
+
+* **`pre_alarm` cannot be encoded.** The frame has exactly two threshold slots and
+  `AMBIENT` spends both. `encode_probe_config` raises `NotImplementedError` rather than
+  writing a frame that quietly ignores it. Resolving this is
+  [Find out whether a probe can hold a target alarm and a pre-alarm at once](https://github.com/kwood1992/thermopro-tp25-ble/issues/9).
+* **The echo confirms the probe and mode only** — not the thresholds. Awaiting it
+  proves the hub parsed the write, which is what this contract claims; it does not prove
+  what the hub stored.
+
 `set_display_unit` and `set_alarm_enabled` already have known opcodes in
 `constants.py`.
 

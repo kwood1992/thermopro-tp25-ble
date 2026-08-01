@@ -24,6 +24,7 @@ Hardware-marked tests are deselected by default (`addopts = ["-m", "not hardware
 | `tests/fixtures/frames.py` | Golden frames from the captures, each with provenance |
 | `tests/fixtures/gatt-timeline.csv` | The full capture timeline, copied from `docs/protocol/` |
 | `tests/test_decode.py` | Wire-format facts that are settled today |
+| `tests/test_probe_config.py` | The `0x23` family and the universal frame layout (#5) |
 | `tests/test_decode_contract.py` | Decode behaviour ticket #8 must deliver |
 | `tests/test_lifecycle.py` | The connection lifecycle contract — acceptance criteria for #8 |
 
@@ -66,6 +67,14 @@ being connected.
 regression detectors, not correctness proofs — see the header comment in
 `tests/fixtures/frames.py`. There is no independent ground truth for what the hub was
 displaying when the captures were taken.
+
+With one exception, added by
+[Decode the probe-configuration command family](https://github.com/kwood1992/thermopro-tp25-ble/issues/5):
+the **target temperature** encoding is proved rather than assumed. The app wrote a
+target our decoder reads as 33.0, and the hub raised its alarm on precisely the frame
+that first read 33.0 — the device itself witnessing that the bytes mean what we say
+they mean. `test_target_temperature_is_confirmed_by_the_hubs_own_alarm` pins it. That
+argument extends to every BCD temperature in the protocol, since they share an encoding.
 
 ## Hardware tests
 

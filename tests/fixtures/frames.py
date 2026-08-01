@@ -14,13 +14,25 @@ number it came from, so any expectation can be traced back to a row in
 ``gatt-timeline.csv`` and re-examined. When a fixture's expected value changes,
 the commit message should say what new evidence justified it.
 
-Frame layout, for orientation (all frames are 20 bytes on the DATA characteristic):
+Ticket #5 has since put one plank under this: the *target temperature* encoding is
+confirmed by the hub's own alarm, so BCD-tenths is no longer a guess for any
+temperature field. See ``tests/test_probe_config.py`` and
+``docs/protocol/probe-config.md``. Everything else in this file is still unwitnessed.
 
-    0x30 temperature   30 0f 5c 0c 00 | P1 P1 P2 P2 P3 P3 P4 P4 | ff ff ff ff | CK | 01 40
-    echo (all others)  OP .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. .. | 02 00
+Frame layout. Every frame in both directions is::
+
+    opcode | length | payload (length bytes) | checksum-of-everything-before
+
+Notifications are then padded to 20 bytes with **residue** -- stale bytes from the
+hub's shared scratch buffer, which is why an echo's tail contains fragments of the
+command that provoked it. Byte 1 says where the message ends; the rest is not data.
+
+    0x30 temperature   30 0f 5c 0c AL | P1 P1 P2 P2 P3 P3 P4 P4 | ff ff ff ff | CK | 01 40
+    echo (all others)  OP LN | payload (LN bytes) | CK | residue ...
 
 Probe temperatures are BCD, tenths of a degree, in the hub's current display unit.
-``ffff`` means no probe is attached to that port.
+``ffff`` means no probe is attached to that port. ``AL`` is the alarm flag -- it pulses
+when a probe crosses its configured threshold (ticket #6 owns naming it properly).
 """
 
 from __future__ import annotations
