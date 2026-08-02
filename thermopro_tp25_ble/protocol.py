@@ -9,6 +9,14 @@ captures by
 [ticket #5](https://github.com/kwood1992/thermopro-tp25-ble/issues/5). Every rule here
 is asserted against all 64 captured `0x23` frames in `tests/test_probe_config.py`.
 
+The rest of the command families and the full notification taxonomy are in
+`docs/protocol/commands.md`, decoded by
+[ticket #6](https://github.com/kwood1992/thermopro-tp25-ble/issues/6) and asserted in
+`tests/test_commands.py`.
+
+**Every temperature on the wire is Celsius**, in both directions, whatever the hub's
+screen is set to -- see `DisplayUnit`.
+
 Framing, which is universal across every opcode in both directions::
 
     opcode | length | payload (length bytes) | checksum
@@ -22,23 +30,61 @@ scratch buffer -- see `decode_frame`.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum
+from datetime import datetime, timedelta
+from enum import Enum, IntEnum
 
 __all__ = [
+    "CLOCK_EPOCH",
     "PROBE_CONFIG_OPCODE",
+    "Ack",
+    "DisplayUnit",
+    "Opcode",
     "ProbeConfig",
     "ProbeMode",
+    "TemperatureFrame",
     "checksum",
     "decode_bcd_tenths",
+    "decode_clock",
+    "decode_display_unit",
     "decode_frame",
+    "decode_notification",
     "decode_probe_config",
     "decode_probe_config_ack",
+    "decode_temperature",
     "encode_bcd_tenths",
+    "encode_clock",
+    "encode_display_unit",
     "encode_frame",
+    "encode_hub_alarm",
+    "encode_opening",
     "encode_probe_config",
+    "encode_read_identity",
+    "encode_silence_alarm",
 ]
 
 PROBE_CONFIG_OPCODE = 0x23
+
+
+class Opcode(IntEnum):
+    """Every opcode the hub speaks. There are eight, and this is all of them.
+
+    All eight appear as writes to CMD, and every notification except `TEMPERATURE` is
+    the hub answering the write that preceded it -- the per-opcode counts match exactly
+    in both directions across the whole capture. The hub raises no events of its own.
+
+    `OPENING` and `IDENTITY` are named for their position and their effect, not their
+    meaning, which is unknown; see `docs/protocol/commands.md`.
+    """
+
+    OPENING = 0x01
+    DISPLAY_UNIT = 0x20
+    HUB_ALARM = 0x21
+    PROBE_CONFIG = 0x23
+    SILENCE_ALARM = 0x27
+    CLOCK = 0x28
+    TEMPERATURE = 0x30
+    IDENTITY = 0x41
+
 
 #: A threshold slot the hub treats as unset. Also what an empty probe port reads in the
 #: temperature stream, so it means "no value here" throughout the protocol.
@@ -106,8 +152,11 @@ def decode_bcd_tenths(pair: bytes) -> float | None:
     """Decode a two-byte packed-decimal temperature in tenths of a degree.
 
     Returns `None` for any pair that is not valid BCD, which covers the `ffff` sentinel.
-    The unit is whatever the hub is currently displaying -- this module does not
-    normalise, and neither does the library.
+
+    The unit is **Celsius**. Ticket #5 recorded it as "the hub's display unit", inferred
+    from frames that happened to be captured in Celsius; ticket #6 switched the hub to
+    Fahrenheit mid-stream and the transmitted numbers did not move. `DisplayUnit`
+    describes the screen, not the wire.
     """
     if len(pair) != 2:
         raise ProtocolError(f"expected two bytes, got {len(pair)}")
@@ -168,6 +217,12 @@ class ProbeConfig:
     | `NONE` | unset | unset |
     | `MEAT` | `target` | `low` -- `0.0` in every captured frame |
     | `AMBIENT` | `high` | `low` |
+
+    Thresholds are Celsius: at t=1919.7 s the user annotated "Set Ambient High 180c /
+    Low 29c" and the frame carried `1799`/`0299`. No `0x23` frame was ever written while
+    the hub displayed Fahrenheit, though, so unlike the temperature stream this is
+    ground truth for one unit rather than a demonstration that the unit is ignored --
+    [ticket #15](https://github.com/kwood1992/thermopro-tp25-ble/issues/15) settles it.
 
     `pre_alarm` has **no slot at all**. Encoding a config that sets it raises, rather
     than dropping it silently and leaving the hub configured differently from what the
@@ -249,3 +304,236 @@ def decode_probe_config_ack(raw: bytes) -> tuple[int, ProbeMode]:
         )
 
     return payload[0], ProbeMode(payload[1])
+
+
+# --------------------------------------------------------------------------------------
+# 0x30 -- the temperature stream
+# --------------------------------------------------------------------------------------
+
+#: How many probe ports the hub reports. The frame carries six two-byte slots; the last
+#: two are `ffff` in all 394 captured frames and this hub has four ports.
+PROBE_COUNT = 4
+
+#: Seconds between temperature notifications: 383 of 393 captured gaps are exactly this.
+STREAM_INTERVAL = 1.5
+
+
+class DisplayUnit(Enum):
+    """What the hub shows on its **screen**.
+
+    This does not affect the wire. Switching the hub to Fahrenheit mid-capture flipped
+    this byte and left the transmitted readings untouched -- 28.7 stayed 28.7 rather
+    than becoming 83.7 -- so every temperature in this protocol is Celsius and the unit
+    is presentation only.
+
+    The two values are shared with `encode_hub_alarm`, where they mean enabled and
+    disabled instead. Why a two-state setting is `0x0c`/`0x0f` is not known; no third
+    value exists anywhere in the captures.
+    """
+
+    CELSIUS = 0x0C
+    FAHRENHEIT = 0x0F
+
+
+@dataclass(frozen=True)
+class TemperatureFrame:
+    """One `0x30` notification: the hub's whole visible state, every 1.5 seconds.
+
+    `probes` is Celsius, in port order, `None` for an empty port -- probe *n* is
+    `probes[n - 1]`, matching `0x23`'s 1-based numbering. The slot index is the port
+    index: unplugging a probe from port 1 and plugging it into port 2 moved the reading
+    from slot 1 to slot 2 in the captures.
+
+    `alarm_ringing` is the *only* way an alarm reaches us. The hub sends no alarm event;
+    it raises this bit in the stream and clears it when the alarm stops or `0x27`
+    silences it. Both captured alarms were probe 1, so whether the byte is a boolean or
+    a per-probe bitmask is unresolved -- read as "something is sounding".
+
+    `unknown_byte` is `0x5c` in every captured frame and is the only byte in the frame
+    that is neither decoded nor structurally explained. 92 decimal is a plausible
+    battery percentage and a battery gauge is exactly what would not move across 35
+    minutes, but that is a hypothesis:
+    [ticket #14](https://github.com/kwood1992/thermopro-tp25-ble/issues/14) settles it,
+    and until then nothing reports a battery level.
+    """
+
+    probes: tuple[float | None, ...]
+    unit: DisplayUnit
+    alarm_ringing: bool
+    unknown_byte: int
+
+
+def decode_temperature(raw: bytes) -> TemperatureFrame:
+    """Decode a `0x30` temperature notification."""
+    opcode, payload = decode_frame(raw)
+    if opcode != Opcode.TEMPERATURE:
+        raise ProtocolError(f"opcode 0x{opcode:02x} is not a temperature frame")
+    if len(payload) != 15:
+        raise ProtocolError(
+            f"a temperature frame takes a fifteen-byte payload, got {len(payload)}"
+        )
+
+    # Slots 5 and 6 (payload[11:15]) are deliberately dropped: unset in every captured
+    # frame, on a hub with four ports.
+    probes = tuple(
+        decode_bcd_tenths(payload[3 + 2 * slot : 5 + 2 * slot])
+        for slot in range(PROBE_COUNT)
+    )
+    return TemperatureFrame(
+        probes=probes,
+        unit=DisplayUnit(payload[1]),
+        alarm_ringing=bool(payload[2]),
+        unknown_byte=payload[0],
+    )
+
+
+# --------------------------------------------------------------------------------------
+# The settings commands
+# --------------------------------------------------------------------------------------
+
+
+def encode_display_unit(unit: DisplayUnit) -> bytes:
+    """Encode the `0x20` write that sets what the hub's screen shows.
+
+    Cosmetic: it does not change the unit of anything transmitted.
+    """
+    return encode_frame(Opcode.DISPLAY_UNIT, bytes([unit.value]))
+
+
+def decode_display_unit(raw: bytes) -> DisplayUnit:
+    """Decode a `0x20` write back into the unit it sets."""
+    opcode, payload = decode_frame(raw)
+    if opcode != Opcode.DISPLAY_UNIT:
+        raise ProtocolError(f"opcode 0x{opcode:02x} is not a display-unit command")
+    if len(payload) != 1:
+        raise ProtocolError(
+            f"display unit takes a one-byte payload, got {len(payload)}"
+        )
+    return DisplayUnit(payload[0])
+
+
+def encode_hub_alarm(enabled: bool) -> bytes:
+    """Encode the `0x21` write, reusing `DisplayUnit`'s two byte values.
+
+    **What this actually controls is unproven.** The capture annotation reads
+    "Disconnect app notify - disable OR device alarm - disable" -- no alarm sounded in
+    the window between the two writes, so the captures cannot distinguish muting the
+    hub's buzzer from suppressing the app's push notifications. Do not name a Home
+    Assistant entity after either until
+    [ticket #12](https://github.com/kwood1992/thermopro-tp25-ble/issues/12) says which.
+    """
+    value = DisplayUnit.CELSIUS.value if enabled else DisplayUnit.FAHRENHEIT.value
+    return encode_frame(Opcode.HUB_ALARM, bytes([value]))
+
+
+def encode_silence_alarm() -> bytes:
+    """Encode the `0x27` write that silences an alarm that is currently sounding.
+
+    Takes no payload. The hub clears `TemperatureFrame.alarm_ringing` about one stream
+    interval later.
+    """
+    return encode_frame(Opcode.SILENCE_ALARM, b"")
+
+
+# --------------------------------------------------------------------------------------
+# 0x28 -- the clock
+# --------------------------------------------------------------------------------------
+
+#: The hub counts seconds from here. Three connections, three writes, one epoch, agreeing
+#: to within 0.6s -- and the deltas between them match the elapsed capture time.
+CLOCK_EPOCH = datetime(2020, 1, 1)  # noqa: DTZ001 -- naive: this is local civil time
+
+
+def encode_clock(when: datetime) -> bytes:
+    """Encode the `0x28` write that sets the hub's clock.
+
+    `when` is naive local civil time. The capture cannot separate "epoch 2020-01-01
+    local, phone in UTC+2" from "epoch 2020-01-01 02:00 UTC, phone in UTC"; local is the
+    reading a device with a screen would want, and nothing in this library depends on
+    which is right.
+    """
+    if when.tzinfo is not None:
+        raise ProtocolError("the hub's clock is naive local civil time, not an instant")
+
+    seconds = round((when - CLOCK_EPOCH).total_seconds())
+    if not 0 <= seconds <= 0xFFFFFFFF:
+        raise ProtocolError(f"{when} is outside the hub's clock range")
+
+    return encode_frame(Opcode.CLOCK, seconds.to_bytes(4, "big"))
+
+
+def decode_clock(raw: bytes) -> datetime:
+    """Decode a `0x28` frame back into the wall-clock time it carries."""
+    opcode, payload = decode_frame(raw)
+    if opcode != Opcode.CLOCK:
+        raise ProtocolError(f"opcode 0x{opcode:02x} is not a clock command")
+    if len(payload) != 4:
+        raise ProtocolError(f"the clock takes a four-byte payload, got {len(payload)}")
+
+    return CLOCK_EPOCH + timedelta(seconds=int.from_bytes(payload, "big"))
+
+
+# --------------------------------------------------------------------------------------
+# 0x01 and 0x41 -- the two frames we replay
+# --------------------------------------------------------------------------------------
+
+#: The payload of the first frame the app writes after enabling notifications. Opaque,
+#: and safe to replay: an independent 2025 capture of a different hub, by a different
+#: person, writes these same bytes, so they are not a per-phone or per-session token.
+#: A decompilation of the vendor app describes them as generated from random values
+#: through lookup tables -- obfuscation the device inverts, not a credential.
+#:
+#: Replay it exactly. The hub validates the payload, not merely its length: altering a
+#: byte and correcting the checksum stops the temperature stream from starting.
+OPENING_PAYLOAD = bytes.fromhex("8a7a13b73ed68b67c2")
+
+
+def encode_opening() -> bytes:
+    """Encode the `0x01` frame that opens a session. The hub answers `01 01 0a`.
+
+    Required. Without it the hub streams nothing and drops the connection after 15-20
+    seconds.
+    """
+    return encode_frame(Opcode.OPENING, OPENING_PAYLOAD)
+
+
+def encode_read_identity() -> bytes:
+    """Encode the `0x41` read. The hub answers `26 11`, constant, meaning unknown.
+
+    Sent because the app sends it and we do not know that it is optional. Nothing reads
+    the answer.
+    """
+    return encode_frame(Opcode.IDENTITY, b"")
+
+
+# --------------------------------------------------------------------------------------
+# Dispatch
+# --------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Ack:
+    """A notification answering a command, rather than the temperature stream.
+
+    Every notification the hub sends other than `0x30` is one of these: the counts match
+    the writes exactly, opcode for opcode. `payload` is the frame's declared payload and
+    nothing else -- for `0x20`, `0x21` and `0x27` that is empty, and the bytes that look
+    like an echo of what you wrote are residue from the hub's shared buffer.
+    """
+
+    opcode: int
+    payload: bytes
+
+
+def decode_notification(raw: bytes) -> TemperatureFrame | Ack:
+    """Classify one notification. The entry point for everything arriving on DATA.
+
+    Dispatching on the opcode is the whole fix for decoding a command's acknowledgement
+    as a temperature: a `0x23` reply is an `Ack`, never a reading. Unknown opcodes come
+    back as an `Ack` too, so a firmware that grows a family logs an unexpected opcode
+    instead of inventing a temperature.
+    """
+    opcode, payload = decode_frame(raw)
+    if opcode == Opcode.TEMPERATURE:
+        return decode_temperature(raw)
+    return Ack(opcode=opcode, payload=payload)

@@ -40,8 +40,8 @@ class TemperatureUnit(Enum):
     FAHRENHEIT
 ```
 
-The hub's own display unit. See [Temperature units](#temperature-units) — the library
-does **not** normalise readings.
+The hub's own display unit — what its screen shows. It does **not** describe the
+readings, which are always Celsius. See [Temperature units](#temperature-units).
 
 ### `ProbeConfig`
 
@@ -81,7 +81,7 @@ change once that ticket settles.
 @dataclass(frozen=True)
 class ProbeState:
     index: int                   # 1..4
-    temperature: float | None    # expressed in TP25State.unit
+    temperature: float | None    # always Celsius -- see Temperature units
     config: ProbeConfig | None   # None while unknown
 ```
 
@@ -275,23 +275,39 @@ contract:
 
 ## Temperature units
 
-The library does **not** normalise. `ProbeState.temperature` is expressed in
-`TP25State.unit` — whatever the hub is currently set to.
+> **Corrected by [ticket #6](https://github.com/kwood1992/thermopro-tp25-ble/issues/6).**
+> This section originally said `ProbeState.temperature` is expressed in
+> `TP25State.unit`. It is not. The hub was switched to Fahrenheit mid-capture and the
+> transmitted readings did not convert — see
+> [`protocol/commands.md`](protocol/commands.md). Everything below is the corrected
+> contract; the *ownership* half of the original decision is unchanged.
 
-Home Assistant, not the library, owns the desired unit:
+**`ProbeState.temperature` is always Celsius.** So is every threshold written with
+`set_probe_config`, as far as the captures can show — that half is not yet proved and is
+[ticket #15](https://github.com/kwood1992/thermopro-tp25-ble/issues/15). The library
+still does not normalise, because there is nothing to normalise.
+
+`TP25State.unit` is the hub's **display** setting: what its screen shows, and nothing
+more. It is worth exposing because it is user-visible device state, not because it
+describes the data.
+
+Home Assistant, not the library, owns the desired display unit:
 
 - HA stores the user's choice and pushes it via `set_display_unit()` from the connected
   callback, on every connect.
-- A user pressing the button on the hub changes the unit; that arrives on the
-  notification stream, `TP25State.unit` follows it, and HA persists the change rather
-  than reverting it on the next reconnect.
+- A user pressing the button on the hub changes it; that arrives on the notification
+  stream, `TP25State.unit` follows it, and HA persists the change rather than reverting
+  it on the next reconnect.
 
 Consequently the handshake must not hard-code a unit. The current
 `HANDSHAKE_COMMANDS` entry `20010c2d` (force Celsius) would stomp the user's setting on
 every reconnect and has to go.
 
-Consumers expose a unit that varies at runtime — in Home Assistant,
-`native_unit_of_measurement` as a property rather than a class attribute.
+Consumers report readings in Celsius — in Home Assistant, `native_unit_of_measurement`
+is `UnitOfTemperature.CELSIUS`, fixed, and HA's own unit system handles display
+conversion. It does **not** need to be a property tracking `state.unit`, which is what
+this document previously said. The hub's display unit becomes a `select` entity in its
+own right rather than a modifier on every temperature.
 
 ---
 
