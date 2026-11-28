@@ -68,10 +68,14 @@ encodes the clock little-endian, which decodes our frames to the year 2051.
 
 ## The whole taxonomy, in one table
 
-Eight opcodes exist. Every one of them is a command the phone writes to CMD, and
-**every notification except `0x30` is the hub answering the write that preceded it** —
+Ten opcodes. Eight are commands the phone writes to CMD in the captures, and **every
+captured notification except `0x30` is the hub answering the write that preceded it** —
 the counts match exactly, opcode for opcode, in both directions. There are no
 server-initiated events on this device other than the temperature stream.
+
+Two further opcodes, `0x24` and `0x26`, never appear in the captures — the app does not
+send them — but were confirmed live against the hub (2026-11-28) and are the read-back
+path the captures lacked. They are documented in "The read-back opcodes" below.
 
 | Opcode | Write | Reply | Meaning |
 | --- | --- | --- | --- |
@@ -79,8 +83,10 @@ server-initiated events on this device other than the temperature stream.
 | `0x41` | `41 00` | `41 02 26 11` | Reads two constant bytes out of the hub |
 | `0x28` | `28 04 <clock>` | echoes the write verbatim | **Sets the hub's clock** |
 | `0x20` | `20 01 <unit>` | `20 00` | Display unit, C or F |
-| `0x21` | `21 01 <0c\|0f>` | `21 00` | Hub alarm enable/disable |
+| `0x21` | `21 01 <0c\|0f>` | `21 00` | Hub **buzzer** mute (see below) |
 | `0x23` | `23 06 <probe> <mode> <A> <B>` | `23 02 <probe> <mode>` | Probe configuration |
+| `0x24` | `24 01 <probe>` | `24 06 <probe> <mode> <A> <B>` | Read a probe's stored profile (live-only) |
+| `0x26` | `26 00` | `26 05 <unit> <beeper> <battery> <b0> <b1>` | Get status (live-only) |
 | `0x27` | `27 00` | `27 00` | Silences a *sounding* alarm |
 | `0x30` | — never written | `30 0f …` every 1.5 s | The temperature stream |
 
@@ -143,8 +149,9 @@ stream is always Celsius**; byte 3 describes the hub's screen, not the wire.
 This corrects [ticket #5](https://github.com/kwood1992/thermopro-tp25-ble/issues/5),
 which recorded the encoding as "BCD tenths in the hub's display unit" — inferred from
 frames that were all captured while the hub happened to be in Celsius. It is now
-*proved* for the stream. It is **not** proved for `0x23` writes, because no `0x23` frame
-was ever written while the hub was in Fahrenheit; see the open questions.
+*proved* for the stream, and for `0x23` writes too: writing a target while the hub
+displayed Fahrenheit changed neither the stored value nor the alarm behaviour (settled
+live, 2026-11-28). The wire is Celsius in both directions.
 
 A `0x23` write does have independent Celsius ground truth of its own, though: at
 t=1919.7 s the user annotated "Set Ambient High 180c / Low 29c" and the frame carried
@@ -193,9 +200,15 @@ device at a second charge level.
 So it is not decoded. `TemperatureFrame.unknown_byte` exposes the raw value under a name
 that promises nothing, `state.battery` stays `None`, and ticket #4's test pinning it
 there stands.
+
+Two live observations now weigh against "constant" (2026-11-28): the byte reads `0x5b`
+(91) rather than the captured `0x5c` (92), so it has moved; and the `0x26` get-status
+reply carries a battery byte that also reads `0x5b`. That corroborates the battery label
+but does not prove it — the byte could still be some other slowly-drifting register.
 [Settle whether the temperature frame's constant byte is the battery](https://github.com/kwood1992/thermopro-tp25-ble/issues/14)
-carries the experiment, which is now much cheaper than it was: compare against what the
-app displays.
+stays open and is being tracked over time rather than settled by a single experiment:
+the vendor app shows no exact percentage, and there is no bench supply or cell swap
+available to force the byte to move.
 
 ---
 
@@ -248,13 +261,12 @@ than `0`/`1` is unknown, and no third value exists anywhere in the captures to
 triangulate from. **Accepted unknown**: it costs nothing, because these are the only two
 values we ever need to write.
 
-`0x21`'s meaning is *not* settled. The user's own capture annotation reads "Disconnect
-app notify - disable OR device alarm - disable" — they did not know either. No alarm
-sounded in the 4.7 s window between the disable at t=75.5 s and the enable at t=80.2 s,
-so the captures cannot distinguish "mutes the hub's buzzer" from "suppresses the app's
-push notifications". Since *hub alarm mute* is a named feature of this project's
-destination, this needs an experiment before an HA entity can honestly be called one or
-the other.
+`0x21` mutes the **hub's buzzer**, not the app's push notifications — settled live
+(2026-11-28). Writing `0x21 = 0x0f` (disable) left the `0x30` alarm flag rising when a
+threshold was crossed, but the hub stayed silent; with `0x21 = 0x0c` (enable) it beeped.
+The `0x26` status byte for the beeper tracks this exact value. So disabling it silences
+the beeper while alarm detection continues — the Home Assistant entity is a *hub-alarm
+mute*, not an alarm-off switch.
 
 ---
 
@@ -322,18 +334,49 @@ The captures never touch it: all 41 writes go to `0x0011` and one CCCD write to 
 **Resolve characteristics by the `1086fff1`/`1086fff2` UUIDs, never by handle number.**
 `constants.py` already does; ticket #8 must keep it that way.
 
-## Families this hub's app never sends
+## The read-back opcodes `0x24` and `0x26`
 
 petrkr's TP902 table lists opcodes absent from our captures entirely: `0x24` read alarm
 for a channel, `0x26` get status, `0x02` backlight, `0x25` temperature snapshot, `0xe0`
-ack/trigger. Whether the TP25 implements any of them is unknown — no capture shows one.
+ack/trigger. No capture shows any of them, because the TP25's app never sends them.
 
-Two are worth an experiment, because they are **read-back** paths and this device has
-none that we know of: no ATT Read Request appears anywhere in the captures, and a `0x23`
-acknowledgement returns the probe and mode only. That absence is what blocks
-[the config-retention ticket](https://github.com/kwood1992/thermopro-tp25-ble/issues/7),
-which now waits on
-[Probe the read-back opcodes the TP25 app never sends](https://github.com/kwood1992/thermopro-tp25-ble/issues/13).
+`0x24` and `0x26` were tested live (2026-11-28) and **both work**, which settles
+[Probe the read-back opcodes the TP25 app never sends](https://github.com/kwood1992/thermopro-tp25-ble/issues/13)
+and unblocks the config-retention question
+[Find out whether the device retains config or the app re-pushes it](https://github.com/kwood1992/thermopro-tp25-ble/issues/7):
+there is a read-back path after all.
+
+### `0x24` — read a probe's stored profile
+
+Request `24 01 <probe>` (probe is 1-based). The reply is the full profile in the **same
+six-byte layout as a `0x23` write**:
+
+```
+24 | 06 | probe | mode | slotA | slotB | CK
+```
+
+`decode_read_alarm` decodes it through the shared `0x23` profile reader. It is a live
+read of *stored* configuration, not an echo: it returns values the app wrote (probe 2
+read back `MEAT 95.0 / 0.0`, the user's own setting), and a write/read/restore round-trip
+on a spare probe showed the reply tracking the write. This is how Home Assistant can
+reconcile instead of blindly pushing.
+
+### `0x26` — get status
+
+Request `26 00`. The reply is five payload bytes:
+
+```
+26 | 05 | unit | beeper | battery | b0 | b1 | CK
+```
+
+| Byte | Meaning |
+| --- | --- |
+| unit | Display unit, the same `0c`/`0f` pair `0x20` writes |
+| beeper | Hub-buzzer mute, the same `0c`/`0f` pair `0x21` writes (`0x0c` = enabled) |
+| battery | `0x5b` (91) — agrees with the temperature stream's byte 2 (see above) |
+| b0, b1 | Not explained. Kept raw as `StatusInfo.unknown` |
+
+The remaining `0x02`, `0x25` and `0xe0` have not been tested.
 
 ---
 
@@ -356,11 +399,11 @@ each answered by a notification, and enabling later would lose the answers.
 
 Step 6 is the app re-pushing every probe profile on every connect, which is direct
 evidence for
-[the config-retention ticket](https://github.com/kwood1992/thermopro-tp25-ble/issues/7):
-whatever the hub retains, the app does not trust it enough to skip the write. It is not
-the whole answer — re-pushing is consistent both with the hub forgetting and with the app
-simply not caring — and the hub is never *read* for configuration. There is not a single
-ATT Read Request against any vendor characteristic in the entire capture.
+[the config-retention ticket](https://github.com/kwood1992/thermopro-tp25-ble/issues/7).
+The captures alone could not settle whether the hub remembers — they never read it back —
+but the question is now answered live: the hub *does* retain config across a disconnect,
+and `0x24` reads it back (see "The read-back opcodes" above). So the app's re-push is
+belt-and-suspenders, not necessity.
 
 Our capture cannot tell whether steps 2–4 are *required*: the first temperature frame
 arrives 1.42 s, 1.55 s and 2.11 s after the CCCD write, against a 1.5 s cadence, which
@@ -377,15 +420,12 @@ costs nothing, which is more than can be said for the frozen one we send today.
 
 ## Open questions
 
-Three, each one experiment, all three doable in a single session at the hub, plus one
-protocol probe:
+Two remain:
 
 | Question | Why it matters | Ticket |
 | --- | --- | --- |
-| Does `0x21` mute the buzzer or the app's notifications? | Hub alarm mute is a named feature of the destination | [Find out whether the hub-alarm command mutes the hub or the app](https://github.com/kwood1992/thermopro-tp25-ble/issues/12) |
-| Do `0x24` and `0x26` work here? | The only candidate read-back path on the device; blocks #7 | [Probe the read-back opcodes the TP25 app never sends](https://github.com/kwood1992/thermopro-tp25-ble/issues/13) |
-| Is byte 2 the battery or a constant? | Two hubs both read exactly 92% | [Settle whether the temperature frame's constant byte is the battery](https://github.com/kwood1992/thermopro-tp25-ble/issues/14) |
-| Are `0x23` writes Celsius, or the display unit? | Every target temperature the library writes | [Find out whether probe thresholds follow the hub's display unit](https://github.com/kwood1992/thermopro-tp25-ble/issues/15) |
+| Is byte 2 the battery or a constant? | The byte moved 92 → 91 and `0x26` agrees it is 91 | [Settle whether the temperature frame's constant byte is the battery](https://github.com/kwood1992/thermopro-tp25-ble/issues/14) |
+| At what temperature does an ambient band actually alarm? | The one captured low-bound alarm fired 0.3° early | [Characterise the ambient band alarm against its written bounds](https://github.com/kwood1992/thermopro-tp25-ble/issues/11) |
 
 Deliberately **not** ticketed:
 

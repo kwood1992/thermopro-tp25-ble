@@ -82,12 +82,19 @@ class TestTheCapturesAreOneRecording:
 
 
 class TestTheTaxonomyIsClosed:
-    """Eight opcodes, and every notification but one is an answer to a write."""
+    """Ten opcodes, and every notification but one is an answer to a write.
+
+    Eight appear in the captures. `READ_ALARM` and `GET_STATUS` never do -- the app does
+    not send them -- so the capture-only test below excludes those two, which were
+    confirmed live by ticket #13.
+    """
 
     def test_only_these_eight_opcodes_exist(self, timeline) -> None:
         seen = {raw[0] for _, raw in _rows(timeline, "CMD")}
         seen |= {raw[0] for _, raw in _rows(timeline, "DATA")}
-        assert seen == {opcode.value for opcode in Opcode}
+        live_only = {Opcode.READ_ALARM, Opcode.GET_STATUS}
+        assert seen == {opcode.value for opcode in Opcode} - live_only
+        assert not (seen & live_only), "the read-back opcodes are never sent by the app"
 
     def test_every_notification_except_the_stream_answers_a_write(
         self, timeline

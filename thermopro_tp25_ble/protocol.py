@@ -41,23 +41,28 @@ __all__ = [
     "Opcode",
     "ProbeConfig",
     "ProbeMode",
+    "StatusInfo",
     "TemperatureFrame",
     "checksum",
     "decode_bcd_tenths",
     "decode_clock",
     "decode_display_unit",
     "decode_frame",
+    "decode_get_status",
     "decode_notification",
     "decode_probe_config",
     "decode_probe_config_ack",
+    "decode_read_alarm",
     "decode_temperature",
     "encode_bcd_tenths",
     "encode_clock",
     "encode_display_unit",
     "encode_frame",
+    "encode_get_status",
     "encode_hub_alarm",
     "encode_opening",
     "encode_probe_config",
+    "encode_read_alarm",
     "encode_read_identity",
     "encode_silence_alarm",
 ]
@@ -66,11 +71,16 @@ PROBE_CONFIG_OPCODE = 0x23
 
 
 class Opcode(IntEnum):
-    """Every opcode the hub speaks. There are eight, and this is all of them.
+    """Every opcode the hub speaks.
 
-    All eight appear as writes to CMD, and every notification except `TEMPERATURE` is
-    the hub answering the write that preceded it -- the per-opcode counts match exactly
-    in both directions across the whole capture. The hub raises no events of its own.
+    Eight appear in the captures as writes to CMD, and every captured notification
+    except `TEMPERATURE` is the hub answering the write that preceded it -- the
+    per-opcode counts match exactly in both directions across the whole capture. The
+    hub raises no events of its own.
+
+    `READ_ALARM` and `GET_STATUS` never appear in the captures: the app does not send
+    them. They were confirmed live against the hub and are the read-back path the
+    captures lacked -- see `docs/protocol/commands.md`.
 
     `OPENING` and `IDENTITY` are named for their position and their effect, not their
     meaning, which is unknown; see `docs/protocol/commands.md`.
@@ -80,6 +90,8 @@ class Opcode(IntEnum):
     DISPLAY_UNIT = 0x20
     HUB_ALARM = 0x21
     PROBE_CONFIG = 0x23
+    READ_ALARM = 0x24
+    GET_STATUS = 0x26
     SILENCE_ALARM = 0x27
     CLOCK = 0x28
     TEMPERATURE = 0x30
@@ -218,17 +230,16 @@ class ProbeConfig:
     | `MEAT` | `target` | `low` -- `0.0` in every captured frame |
     | `AMBIENT` | `high` | `low` |
 
-    Thresholds are Celsius: at t=1919.7 s the user annotated "Set Ambient High 180c /
-    Low 29c" and the frame carried `1799`/`0299`. No `0x23` frame was ever written while
-    the hub displayed Fahrenheit, though, so unlike the temperature stream this is
-    ground truth for one unit rather than a demonstration that the unit is ignored --
-    [ticket #15](https://github.com/kwood1992/thermopro-tp25-ble/issues/15) settles it.
+    Thresholds are Celsius. Confirmed live: writing a target while the hub displayed
+    Fahrenheit changed neither the stored value nor when the alarm fired, so the wire is
+    Celsius in *both* directions -- the display unit is presentation only, exactly as
+    for the temperature stream (see `DisplayUnit`).
 
     `pre_alarm` has **no slot at all**. Encoding a config that sets it raises, rather
     than dropping it silently and leaving the hub configured differently from what the
-    caller asked for. Whether the pre-alarm can live in `MEAT`'s spare slot B is the
-    open question in
-    [ticket #9](https://github.com/kwood1992/thermopro-tp25-ble/issues/9).
+    caller asked for. Confirmed live: `MEAT`'s spare slot B is stored but ignored by the
+    alarm logic in both directions, so it cannot carry a pre-alarm -- the feature needs
+    the two-stage scheme or `AMBIENT`'s high/low band instead.
     """
 
     mode: ProbeMode
@@ -267,16 +278,12 @@ def encode_probe_config(index: int, config: ProbeConfig) -> bytes:
     return encode_frame(PROBE_CONFIG_OPCODE, payload)
 
 
-def decode_probe_config(raw: bytes) -> tuple[int, ProbeConfig]:
-    """Decode a `0x23` write back into `(index, config)`."""
-    opcode, payload = decode_frame(raw)
-    if opcode != PROBE_CONFIG_OPCODE:
-        raise ProtocolError(f"opcode 0x{opcode:02x} is not probe configuration")
-    if len(payload) != 6:
-        raise ProtocolError(
-            f"probe configuration takes a six-byte payload, got {len(payload)}"
-        )
+def _decode_probe_profile(payload: bytes) -> tuple[int, ProbeConfig]:
+    """Decode a six-byte `probe | mode | slotA | slotB` payload into `(index, config)`.
 
+    Shared by `decode_probe_config` (a `0x23` write) and `decode_read_alarm` (a `0x24`
+    reply), which carry the same payload layout.
+    """
     index = payload[0]
     mode = ProbeMode(payload[1])
     slot_a = decode_bcd_tenths(payload[2:4])
@@ -287,6 +294,19 @@ def decode_probe_config(raw: bytes) -> tuple[int, ProbeConfig]:
     if mode is ProbeMode.AMBIENT:
         return index, ProbeConfig(mode, high=slot_a, low=slot_b)
     return index, ProbeConfig(mode)
+
+
+def decode_probe_config(raw: bytes) -> tuple[int, ProbeConfig]:
+    """Decode a `0x23` write back into `(index, config)`."""
+    opcode, payload = decode_frame(raw)
+    if opcode != PROBE_CONFIG_OPCODE:
+        raise ProtocolError(f"opcode 0x{opcode:02x} is not probe configuration")
+    if len(payload) != 6:
+        raise ProtocolError(
+            f"probe configuration takes a six-byte payload, got {len(payload)}"
+        )
+
+    return _decode_probe_profile(payload)
 
 
 def decode_probe_config_ack(raw: bytes) -> tuple[int, ProbeMode]:
@@ -304,6 +324,77 @@ def decode_probe_config_ack(raw: bytes) -> tuple[int, ProbeMode]:
         )
 
     return payload[0], ProbeMode(payload[1])
+
+
+# --------------------------------------------------------------------------------------
+# 0x24 and 0x26 -- the read-back opcodes the app never sends
+# --------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class StatusInfo:
+    """The hub's status, read by the `0x26` get-status opcode.
+
+    Confirmed live: the reply payload is `unit | beeper | battery | b0 | b1`, five
+    bytes. `unknown` holds the two trailing bytes (`b0`, `b1`), not yet explained.
+    `battery` agrees with the temperature stream's battery byte (see
+    `TemperatureFrame`), and `beeper_enabled` is the same `0x0c`/`0x0f` pair that `0x21`
+    writes (see `encode_hub_alarm`).
+    """
+
+    unit: DisplayUnit
+    beeper_enabled: bool
+    battery: int
+    unknown: bytes
+
+
+def encode_read_alarm(probe: int) -> bytes:
+    """Encode the `0x24` read-alarm request for probe `probe` (1-based)."""
+    if not 1 <= probe <= PROBE_COUNT:
+        raise ProtocolError(f"probe index {probe} is outside 1..{PROBE_COUNT}")
+    return encode_frame(Opcode.READ_ALARM, bytes([probe]))
+
+
+def decode_read_alarm(raw: bytes) -> tuple[int, ProbeConfig]:
+    """Decode a `0x24` reply into `(probe, config)`.
+
+    The reply payload has the same `probe | mode | slotA | slotB` layout as a `0x23`
+    write, so it decodes through the shared profile reader.
+    """
+    opcode, payload = decode_frame(raw)
+    if opcode != Opcode.READ_ALARM:
+        raise ProtocolError(f"opcode 0x{opcode:02x} is not a read-alarm reply")
+    if len(payload) != 6:
+        raise ProtocolError(
+            f"a read-alarm reply takes a six-byte payload, got {len(payload)}"
+        )
+
+    return _decode_probe_profile(payload)
+
+
+def encode_get_status() -> bytes:
+    """Encode the `0x26` get-status request. Takes no payload."""
+    return encode_frame(Opcode.GET_STATUS, b"")
+
+
+def decode_get_status(raw: bytes) -> StatusInfo:
+    """Decode a `0x26` get-status reply into a `StatusInfo`."""
+    opcode, payload = decode_frame(raw)
+    if opcode != Opcode.GET_STATUS:
+        raise ProtocolError(f"opcode 0x{opcode:02x} is not a get-status reply")
+    if len(payload) != 5:
+        raise ProtocolError(
+            f"a get-status reply takes a five-byte payload, got {len(payload)}"
+        )
+
+    unit = DisplayUnit(payload[0])
+    beeper_enabled = payload[1] == DisplayUnit.CELSIUS.value
+    return StatusInfo(
+        unit=unit,
+        beeper_enabled=beeper_enabled,
+        battery=payload[2],
+        unknown=bytes(payload[3:5]),
+    )
 
 
 # --------------------------------------------------------------------------------------
@@ -415,12 +506,11 @@ def decode_display_unit(raw: bytes) -> DisplayUnit:
 def encode_hub_alarm(enabled: bool) -> bytes:
     """Encode the `0x21` write, reusing `DisplayUnit`'s two byte values.
 
-    **What this actually controls is unproven.** The capture annotation reads
-    "Disconnect app notify - disable OR device alarm - disable" -- no alarm sounded in
-    the window between the two writes, so the captures cannot distinguish muting the
-    hub's buzzer from suppressing the app's push notifications. Do not name a Home
-    Assistant entity after either until
-    [ticket #12](https://github.com/kwood1992/thermopro-tp25-ble/issues/12) says which.
+    This controls the hub's **buzzer**, not the app's push notifications. Confirmed
+    live: with `0x21 = 0x0f` (disabled) the `0x30` alarm flag still rises when a
+    threshold is crossed, but the hub stays silent. The `0x26` status byte for the
+    beeper tracks this exact value. So disabling it mutes the beeper while alarm
+    detection continues -- the Home Assistant entity this maps to is a *hub-alarm mute*.
     """
     value = DisplayUnit.CELSIUS.value if enabled else DisplayUnit.FAHRENHEIT.value
     return encode_frame(Opcode.HUB_ALARM, bytes([value]))
