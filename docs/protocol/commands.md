@@ -110,7 +110,7 @@ are exactly 1.50 s; none exceeds 1.75 s within a connection).
 
 | Byte | Value | Meaning |
 | --- | --- | --- |
-| 2 | `5c` in all 394 frames | **Unexplained.** The battery candidate — see below |
+| 2 | `5c` in all 394 frames | **Battery level** (0–100). Corroborated, not yet confirmed — see below |
 | 3 | `0c` / `0f` | Display unit, the same enum `0x20` writes |
 | 4 | `00` / `01` | **The hub's alarm is sounding** |
 | 5–12 | BCD tenths, `ffff` = empty port | Probes 1–4, in port order |
@@ -181,34 +181,27 @@ boolean or a per-probe bitmask is unresolved**. Treating it as a boolean is safe
 set means *something* is sounding. Attributing the alarm to a probe means comparing
 readings against the thresholds we wrote, which is HA's job anyway.
 
-### Byte 2 and the battery
+### Byte 2 is the battery
 
-`0x5c` — 92 decimal — in every frame of every connection, unchanged across 35 minutes.
-It is the only byte in the frame that is neither explained nor visibly constant *for a
-reason*, and the evidence about it points both ways.
+`0x5c` — 92 decimal — in every frame of every captured connection, unchanged across 35
+minutes. Treated as the **battery level** since ticket #14, which settled it as "battery,
+corroborated but not yet confirmed".
 
-**Prior art says battery.** petrkr's TP902 spec lists `0x30`'s `data[0]` as battery, and
-stahnma's TP25 spec says "byte 2 = battery percentage (0–100)". 92 is in range, and a
-gauge that does not move in 35 minutes is what a battery does.
+**For battery.** Prior art labels it battery — petrkr's TP902 spec lists `0x30`'s
+`data[0]` as battery, stahnma's TP25 says "byte 2 = battery percentage (0–100)" — and 92
+is in range, with a gauge that does not move in 35 minutes being exactly how a battery
+behaves.
 
-**The independent capture says constant.** The TP902 frame above reads `0x5c` at byte 2
-as well. Two hubs, two models, two countries, ten months apart, both at *precisely* 92%.
-A battery gauge does not do that. A constant does — and the third-party specs, which
-overlap heavily in wording, may have copied one another rather than each observing a
-device at a second charge level.
+**Against "constant".** Two live observations (2026-11-28) moved it off that reading: the
+byte reads `0x5b` (91) live rather than the captured `0x5c` (92), so it has moved; and
+the `0x26` get-status reply carries a battery byte that also reads `0x5b`.
 
-So it is not decoded. `TemperatureFrame.unknown_byte` exposes the raw value under a name
-that promises nothing, `state.battery` stays `None`, and ticket #4's test pinning it
-there stands.
-
-Two live observations now weigh against "constant" (2026-11-28): the byte reads `0x5b`
-(91) rather than the captured `0x5c` (92), so it has moved; and the `0x26` get-status
-reply carries a battery byte that also reads `0x5b`. That corroborates the battery label
-but does not prove it — the byte could still be some other slowly-drifting register.
-[Settle whether the temperature frame's constant byte is the battery](https://github.com/kwood1992/thermopro-tp25-ble/issues/14)
-stays open and is being tracked over time rather than settled by a single experiment:
-the vendor app shows no exact percentage, and there is no bench supply or cell swap
-available to force the byte to move.
+So `TemperatureFrame.battery_percent` is wired through to `state.battery`, with the
+caveat that no controlled test has confirmed it yet: the vendor app shows no exact
+percentage and there is no bench supply or cell swap available, so
+[#14](https://github.com/kwood1992/thermopro-tp25-ble/issues/14) closed on "battery, not
+yet confirmed" rather than a controlled discharge. Two hubs agreeing on 92% in capture
+could still be coincidence.
 
 ---
 
@@ -420,11 +413,10 @@ costs nothing, which is more than can be said for the frozen one we send today.
 
 ## Open questions
 
-Two remain:
+One remains:
 
 | Question | Why it matters | Ticket |
 | --- | --- | --- |
-| Is byte 2 the battery or a constant? | The byte moved 92 → 91 and `0x26` agrees it is 91 | [Settle whether the temperature frame's constant byte is the battery](https://github.com/kwood1992/thermopro-tp25-ble/issues/14) |
 | At what temperature does an ambient band actually alarm? | The one captured low-bound alarm fired 0.3° early | [Characterise the ambient band alarm against its written bounds](https://github.com/kwood1992/thermopro-tp25-ble/issues/11) |
 
 Deliberately **not** ticketed:

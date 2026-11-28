@@ -3,8 +3,9 @@
 The agreed contract for `thermopro_tp25_ble`, settled in
 [Settle the library's public API surface](https://github.com/kwood1992/thermopro-tp25-ble/issues/3).
 
-**This describes the target, not the code on `main` today.** Implementation lands in
-[Rewrite the connection lifecycle to the HA contract](https://github.com/kwood1992/thermopro-tp25-ble/issues/8).
+**This is the implemented contract.** The lifecycle rewrite landed in
+[Rewrite the connection lifecycle to the HA contract](https://github.com/kwood1992/thermopro-tp25-ble/issues/8),
+on the `client/ha-contract` branch.
 
 The reference pair throughout is [`ld2410-ble`](https://github.com/930913/ld2410-ble)
 and Home Assistant's `ld2410_ble` integration: the library owns the connection and
@@ -68,9 +69,10 @@ await hub.set_probe_config(1, replace(current, target=63.0))
 ```
 
 This keeps the question of *what the current config actually is* visible at the call
-site rather than buried inside a merge. Whether a trustworthy current config exists at
-all depends on
-[Find out whether the device retains config or the app re-pushes it](https://github.com/kwood1992/thermopro-tp25-ble/issues/7).
+site rather than buried inside a merge. The device retains its config and `0x24` reads
+it back, so a trustworthy current config is obtainable
+[Find out whether the device retains config or the app re-pushes it](https://github.com/kwood1992/thermopro-tp25-ble/issues/7)
+— the library just does not read it as part of the streaming path yet.
 
 Per-field convenience setters (`set_probe_target(...)`) remain a purely additive
 change once that ticket settles.
@@ -111,8 +113,9 @@ The whole device at a moment, handed out as one immutable object.
 change both with the buttons on the hub. Consumers must be able to follow the device
 rather than fight it.
 
-`battery` decoding is known-wrong today (`data[-3]`) and is tracked separately on the
-map.
+`battery` is the hub's battery level, 0–100, read from the temperature stream's first
+byte (`battery_percent`). Corroborated by the `0x26` status byte and by the value moving
+between captures, but not yet confirmed by a controlled discharge — see ticket #14.
 
 ### Exceptions
 
@@ -261,15 +264,16 @@ Payload encoding for `set_probe_config` is decoded and implemented in
 contract:
 
 * **`pre_alarm` cannot be encoded.** The frame has exactly two threshold slots and
-  `AMBIENT` spends both. `encode_probe_config` raises `NotImplementedError` rather than
-  writing a frame that quietly ignores it. Resolving this is
-  [Find out whether a probe can hold a target alarm and a pre-alarm at once](https://github.com/kwood1992/thermopro-tp25-ble/issues/9).
+  `AMBIENT` spends both; `MEAT`'s spare slot is stored but inert (confirmed live in
+  [ticket #9](https://github.com/kwood1992/thermopro-tp25-ble/issues/9)), so
+  `encode_probe_config` raises `NotImplementedError` rather than writing a frame that
+  quietly ignores it. A pre-alarm needs the two-stage scheme or `AMBIENT`'s band.
 * **The echo confirms the probe and mode only** — not the thresholds. Awaiting it
   proves the hub parsed the write, which is what this contract claims; it does not prove
   what the hub stored.
 
-`set_display_unit` and `set_alarm_enabled` already have known opcodes in
-`constants.py`.
+`set_display_unit` and `set_alarm_enabled` have known opcodes, encoded by
+`thermopro_tp25_ble.protocol` (`encode_display_unit`, `encode_hub_alarm`).
 
 ---
 
@@ -283,9 +287,10 @@ contract:
 > contract; the *ownership* half of the original decision is unchanged.
 
 **`ProbeState.temperature` is always Celsius.** So is every threshold written with
-`set_probe_config`, as far as the captures can show — that half is not yet proved and is
-[ticket #15](https://github.com/kwood1992/thermopro-tp25-ble/issues/15). The library
-still does not normalise, because there is nothing to normalise.
+`set_probe_config` — proved live in
+[ticket #15](https://github.com/kwood1992/thermopro-tp25-ble/issues/15), which found the
+wire Celsius in both directions regardless of the display unit. The library still does
+not normalise, because there is nothing to normalise.
 
 `TP25State.unit` is the hub's **display** setting: what its screen shows, and nothing
 more. It is worth exposing because it is user-visible device state, not because it
