@@ -35,6 +35,7 @@ from .protocol import (
     encode_opening,
     encode_probe_config,
     encode_read_identity,
+    encode_silence_alarm,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -72,6 +73,7 @@ class TP25State:
     battery: int | None
     unit: TemperatureUnit | None
     alarm_enabled: bool | None
+    alarm_ringing: bool | None
 
 
 # --------------------------------------------------------------------------------------
@@ -313,9 +315,11 @@ class ThermoProTP25:
             probes=probes,
             battery=frame.battery_percent,
             unit=frame.unit,
-            # The stream carries no hub-alarm-mute bit; populated separately if ever
-            # read back via 0x26.
+            # The stream carries no hub-alarm-mute bit; get_status() populates this.
             alarm_enabled=None,
+            # The stream carries no per-probe attribution; this means "something is
+            # sounding" and is None only before the first frame.
+            alarm_ringing=frame.alarm_ringing,
         )
 
     # -- commands -----------------------------------------------------------
@@ -350,3 +354,7 @@ class ThermoProTP25:
     async def set_alarm_enabled(self, enabled: bool) -> None:
         """Mute or unmute the hub's buzzer without disabling alarm detection."""
         await self._write_and_await_echo(encode_hub_alarm(enabled))
+
+    async def silence_alarm(self) -> None:
+        """Silence an alarm that is currently sounding, awaiting its echo."""
+        await self._write_and_await_echo(encode_silence_alarm())
