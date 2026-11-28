@@ -9,6 +9,7 @@ license = "Apache-2.0"
 classifiers = []
 dependencies = [
     "bleak>=1.0.1",
+    "bleak-retry-connector>=3.0.0",
 ]
 
 [build-system]

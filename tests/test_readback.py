@@ -11,7 +11,7 @@ from __future__ import annotations
 import pytest
 
 from thermopro_tp25_ble.protocol import (
-    DisplayUnit,
+    TemperatureUnit,
     Opcode,
     ProbeConfig,
     ProbeMode,
@@ -109,14 +109,14 @@ class TestGetStatus:
     def test_decodes_the_captured_reply(self):
         status = decode_get_status(bytes.fromhex(GET_STATUS_REPLY))
         assert status == StatusInfo(
-            unit=DisplayUnit.CELSIUS,
+            unit=TemperatureUnit.CELSIUS,
             beeper_enabled=True,
             battery=0x5B,
             unknown=b"\x03\x0f",
         )
 
     def test_beeper_disabled_value(self):
-        # 0x0f is the disabled value, same as 0x21 disable and DisplayUnit.FAHRENHEIT.
+        # 0x0f is the disabled value, same as 0x21 disable and TemperatureUnit.FAHRENHEIT.
         raw = bytes.fromhex("26050c0f5b030fb3")  # checksum = sum(26 05 0c 0f 5b 03 0f)
         status = decode_get_status(raw)
         assert status.beeper_enabled is False

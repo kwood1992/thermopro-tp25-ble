@@ -15,7 +15,7 @@ The rest of the command families and the full notification taxonomy are in
 `tests/test_commands.py`.
 
 **Every temperature on the wire is Celsius**, in both directions, whatever the hub's
-screen is set to -- see `DisplayUnit`.
+screen is set to -- see `TemperatureUnit`.
 
 Framing, which is universal across every opcode in both directions::
 
@@ -37,7 +37,7 @@ __all__ = [
     "CLOCK_EPOCH",
     "PROBE_CONFIG_OPCODE",
     "Ack",
-    "DisplayUnit",
+    "TemperatureUnit",
     "Opcode",
     "ProbeConfig",
     "ProbeMode",
@@ -167,7 +167,7 @@ def decode_bcd_tenths(pair: bytes) -> float | None:
 
     The unit is **Celsius**. Ticket #5 recorded it as "the hub's display unit", inferred
     from frames that happened to be captured in Celsius; ticket #6 switched the hub to
-    Fahrenheit mid-stream and the transmitted numbers did not move. `DisplayUnit`
+    Fahrenheit mid-stream and the transmitted numbers did not move. `TemperatureUnit`
     describes the screen, not the wire.
     """
     if len(pair) != 2:
@@ -233,7 +233,7 @@ class ProbeConfig:
     Thresholds are Celsius. Confirmed live: writing a target while the hub displayed
     Fahrenheit changed neither the stored value nor when the alarm fired, so the wire is
     Celsius in *both* directions -- the display unit is presentation only, exactly as
-    for the temperature stream (see `DisplayUnit`).
+    for the temperature stream (see `TemperatureUnit`).
 
     `pre_alarm` has **no slot at all**. Encoding a config that sets it raises, rather
     than dropping it silently and leaving the hub configured differently from what the
@@ -342,7 +342,7 @@ class StatusInfo:
     writes (see `encode_hub_alarm`).
     """
 
-    unit: DisplayUnit
+    unit: TemperatureUnit
     beeper_enabled: bool
     battery: int
     unknown: bytes
@@ -387,8 +387,8 @@ def decode_get_status(raw: bytes) -> StatusInfo:
             f"a get-status reply takes a five-byte payload, got {len(payload)}"
         )
 
-    unit = DisplayUnit(payload[0])
-    beeper_enabled = payload[1] == DisplayUnit.CELSIUS.value
+    unit = TemperatureUnit(payload[0])
+    beeper_enabled = payload[1] == TemperatureUnit.CELSIUS.value
     return StatusInfo(
         unit=unit,
         beeper_enabled=beeper_enabled,
@@ -409,7 +409,7 @@ PROBE_COUNT = 4
 STREAM_INTERVAL = 1.5
 
 
-class DisplayUnit(Enum):
+class TemperatureUnit(Enum):
     """What the hub shows on its **screen**.
 
     This does not affect the wire. Switching the hub to Fahrenheit mid-capture flipped
@@ -440,18 +440,18 @@ class TemperatureFrame:
     silences it. Both captured alarms were probe 1, so whether the byte is a boolean or
     a per-probe bitmask is unresolved -- read as "something is sounding".
 
-    `unknown_byte` is `0x5c` in every captured frame and is the only byte in the frame
-    that is neither decoded nor structurally explained. 92 decimal is a plausible
-    battery percentage and a battery gauge is exactly what would not move across 35
-    minutes, but that is a hypothesis:
-    [ticket #14](https://github.com/kwood1992/thermopro-tp25-ble/issues/14) settles it,
-    and until then nothing reports a battery level.
+    `battery_percent` is the hub's battery level, 0-100. It read `0x5c` (92) in every
+    captured frame and `0x5b` (91) live -- corroborated by the `0x26` status byte
+    agreeing with it, and by the value having moved between captures. It is treated as
+    battery, with the caveat that no controlled test (bench supply or cell swap) has
+    confirmed it yet;
+    [ticket #14](https://github.com/kwood1992/thermopro-tp25-ble/issues/14) tracks it.
     """
 
     probes: tuple[float | None, ...]
-    unit: DisplayUnit
+    unit: TemperatureUnit
     alarm_ringing: bool
-    unknown_byte: int
+    battery_percent: int
 
 
 def decode_temperature(raw: bytes) -> TemperatureFrame:
@@ -472,9 +472,9 @@ def decode_temperature(raw: bytes) -> TemperatureFrame:
     )
     return TemperatureFrame(
         probes=probes,
-        unit=DisplayUnit(payload[1]),
+        unit=TemperatureUnit(payload[1]),
         alarm_ringing=bool(payload[2]),
-        unknown_byte=payload[0],
+        battery_percent=payload[0],
     )
 
 
@@ -483,7 +483,7 @@ def decode_temperature(raw: bytes) -> TemperatureFrame:
 # --------------------------------------------------------------------------------------
 
 
-def encode_display_unit(unit: DisplayUnit) -> bytes:
+def encode_display_unit(unit: TemperatureUnit) -> bytes:
     """Encode the `0x20` write that sets what the hub's screen shows.
 
     Cosmetic: it does not change the unit of anything transmitted.
@@ -491,7 +491,7 @@ def encode_display_unit(unit: DisplayUnit) -> bytes:
     return encode_frame(Opcode.DISPLAY_UNIT, bytes([unit.value]))
 
 
-def decode_display_unit(raw: bytes) -> DisplayUnit:
+def decode_display_unit(raw: bytes) -> TemperatureUnit:
     """Decode a `0x20` write back into the unit it sets."""
     opcode, payload = decode_frame(raw)
     if opcode != Opcode.DISPLAY_UNIT:
@@ -500,11 +500,11 @@ def decode_display_unit(raw: bytes) -> DisplayUnit:
         raise ProtocolError(
             f"display unit takes a one-byte payload, got {len(payload)}"
         )
-    return DisplayUnit(payload[0])
+    return TemperatureUnit(payload[0])
 
 
 def encode_hub_alarm(enabled: bool) -> bytes:
-    """Encode the `0x21` write, reusing `DisplayUnit`'s two byte values.
+    """Encode the `0x21` write, reusing `TemperatureUnit`'s two byte values.
 
     This controls the hub's **buzzer**, not the app's push notifications. Confirmed
     live: with `0x21 = 0x0f` (disabled) the `0x30` alarm flag still rises when a
@@ -512,7 +512,7 @@ def encode_hub_alarm(enabled: bool) -> bytes:
     beeper tracks this exact value. So disabling it mutes the beeper while alarm
     detection continues -- the Home Assistant entity this maps to is a *hub-alarm mute*.
     """
-    value = DisplayUnit.CELSIUS.value if enabled else DisplayUnit.FAHRENHEIT.value
+    value = TemperatureUnit.CELSIUS.value if enabled else TemperatureUnit.FAHRENHEIT.value
     return encode_frame(Opcode.HUB_ALARM, bytes([value]))
 
 

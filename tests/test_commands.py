@@ -23,7 +23,7 @@ from thermopro_tp25_ble.protocol import (
     PROBE_COUNT,
     STREAM_INTERVAL,
     Ack,
-    DisplayUnit,
+    TemperatureUnit,
     Opcode,
     ProtocolError,
     TemperatureFrame,
@@ -135,14 +135,16 @@ class TestTemperatureFrames:
             count += 1
         assert count == 394
 
-    def test_the_unknown_byte_never_moves(self, timeline) -> None:
-        """0x5c in all 394 frames -- the battery hypothesis, and only a hypothesis.
+    def test_the_battery_percent_never_moves(self, timeline) -> None:
+        """0x5c (92%) in all 394 frames -- the battery level, corroborated.
 
-        This fails the day a capture shows it changing, which is the moment it becomes
-        worth decoding. See ticket #14.
+        It does not move within a capture, which is exactly how a battery behaves over
+        35 minutes. Treated as battery since ticket #14: the value moved between
+        captures (0x5b live) and the 0x26 status byte agrees. Not yet confirmed by a
+        controlled discharge.
         """
         values = {
-            decode_temperature(raw).unknown_byte
+            decode_temperature(raw).battery_percent
             for _, raw in _rows(timeline, "DATA", Opcode.TEMPERATURE)
         }
         assert values == {0x5C}
@@ -208,7 +210,7 @@ class TestTheWireIsAlwaysCelsius:
             (float(row["elapsed_s"]), decode_temperature(raw).unit)
             for row, raw in _rows(timeline, "DATA", Opcode.TEMPERATURE)
         ]
-        fahrenheit = [t for t, unit in units if unit is DisplayUnit.FAHRENHEIT]
+        fahrenheit = [t for t, unit in units if unit is TemperatureUnit.FAHRENHEIT]
 
         assert fahrenheit, "the capture contains a Fahrenheit window"
         assert all(20.9 < t < 32.6 for t in fahrenheit), (
@@ -224,7 +226,7 @@ class TestTheWireIsAlwaysCelsius:
         ]
         across = [frame.probes[0] for frame in readings if frame.probes[0] is not None]
 
-        assert {frame.unit for frame in readings} == set(DisplayUnit), (
+        assert {frame.unit for frame in readings} == set(TemperatureUnit), (
             "this window must straddle both unit settings"
         )
         assert max(across) - min(across) < 1.0, (
@@ -316,7 +318,7 @@ class TestTheClock:
 class TestTheSettingsCommands:
     @pytest.mark.parametrize(
         ("unit", "expected"),
-        [(DisplayUnit.CELSIUS, "20010c2d"), (DisplayUnit.FAHRENHEIT, "20010f30")],
+        [(TemperatureUnit.CELSIUS, "20010c2d"), (TemperatureUnit.FAHRENHEIT, "20010f30")],
     )
     def test_display_unit_matches_the_capture(self, unit, expected) -> None:
         assert encode_display_unit(unit).hex() == expected
@@ -349,7 +351,7 @@ class TestTheSettingsCommands:
                 decode_display_unit(raw)
             ),
             Opcode.HUB_ALARM: lambda raw: encode_hub_alarm(
-                decode_frame(raw)[1][0] == DisplayUnit.CELSIUS.value
+                decode_frame(raw)[1][0] == TemperatureUnit.CELSIUS.value
             ),
             Opcode.SILENCE_ALARM: lambda raw: encode_silence_alarm(),
         }
@@ -430,23 +432,23 @@ class TestAgainstAnIndependentCapture:
 
     def test_a_foreign_temperature_frame_decodes(self) -> None:
         frame = decode_temperature(bytes.fromhex(self.FOREIGN_TEMPERATURE))
-        assert frame.unit is DisplayUnit.CELSIUS
+        assert frame.unit is TemperatureUnit.CELSIUS
         assert frame.alarm_ringing is False
         assert frame.probes == (None, 15.0, None, 69.0)
 
-    def test_a_different_hub_reports_the_same_unknown_byte(self) -> None:
-        """Which is why the battery hypothesis is a ticket and not a decode.
+    def test_a_different_hub_reports_the_same_battery_percent(self) -> None:
+        """The independent capture also reads 0x5c here -- now treated as battery.
 
         Prior art (petrkr's TP902 spec, stahnma's TP25 spec) labels this byte a battery
-        percentage. Both captures in existence read exactly 0x5c -- two different hubs,
-        two different models, ten months apart, both at precisely 92%. A gauge does not
-        behave like that, and a constant does. See ticket #14.
+        percentage, and the independent capture reads exactly 0x5c. Treated as battery,
+        with the caveat that two hubs agreeing on 92% could be coincidence rather than
+        confirmation. See ticket #14.
         """
         ours = decode_temperature(
             bytes.fromhex("300f5c0c000292ffffffffffffffffffff310140")
         )
         theirs = decode_temperature(bytes.fromhex(self.FOREIGN_TEMPERATURE))
-        assert ours.unknown_byte == theirs.unknown_byte == 0x5C
+        assert ours.battery_percent == theirs.battery_percent == 0x5C
 
     def test_the_opening_reply_differs_between_models(self) -> None:
         """petrkr reads the reply as device type + probe count. Not on this hub.

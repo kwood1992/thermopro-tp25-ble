@@ -1,11 +1,23 @@
 """TP25 BLE thermometer client library."""
 
-from .client import BatteryInfo, BatteryReading, ProbeInfo, ProbeReading, ThermoProTP25
+from .client import (
+    ProbeState,
+    TP25CommandError,
+    TP25Error,
+    TP25State,
+    ThermoProTP25,
+)
+from .constants import NUM_PROBES
+from .protocol import ProbeConfig, ProbeMode, TemperatureUnit
 
 __all__ = [
-    "BatteryInfo",
-    "BatteryReading",
-    "ProbeInfo",
-    "ProbeReading",
+    "NUM_PROBES",
+    "ProbeConfig",
+    "ProbeMode",
+    "ProbeState",
+    "TP25CommandError",
+    "TP25Error",
+    "TP25State",
+    "TemperatureUnit",
     "ThermoProTP25",
 ]

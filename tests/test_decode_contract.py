@@ -74,25 +74,21 @@ class TestTemperatureDecoding:
         assert [probe.index for probe in hub.state.probes] == [1, 2, 3, 4]
 
 
-class TestBatteryIsUndecoded:
-    async def test_battery_is_none_until_someone_decodes_it(
+class TestBatteryIsDecoded:
+    async def test_battery_is_decoded_from_the_stream(
         self, radio, ble_device
     ) -> None:
-        """We do not know the battery encoding. Reporting ``None`` beats reporting a lie.
+        """The stream's first byte is the battery level, 0-100.
 
-        ``decode_packet`` currently returns ``data[-3]``, which the checksum analysis in
-        ``test_decode.py`` shows is the temperature frame's **checksum byte** -- a value
-        that varies with the payload and therefore looks like a fluctuating battery
-        reading while being nothing of the sort. That line is deleted, not improved.
-
-        This test fails the day battery is genuinely decoded, which is the correct moment
-        to be interrupted.
+        Treated as battery since ticket #14 -- corroborated by the value moving between
+        captures and the 0x26 status byte agreeing -- with the caveat that no controlled
+        discharge has confirmed it yet. All captured frames read 0x5c (92%).
         """
         hub = await _connected_hub(radio, ble_device)
         for frame in TEMPERATURE_FRAMES:
             radio.client.fire_notification(frame.hex)
             await _settle()
-            assert hub.state.battery is None
+            assert hub.state.battery == 92
 
 
 class TestFrameClassification:
