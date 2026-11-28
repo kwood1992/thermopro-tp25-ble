@@ -14,8 +14,9 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
+from typing import cast
 
 from bleak import BleakError
 from bleak.backends.device import BLEDevice
@@ -26,14 +27,19 @@ from .protocol import (
     Opcode,
     ProbeConfig,
     ProtocolError,
+    StatusInfo,
     TemperatureFrame,
     TemperatureUnit,
+    decode_get_status,
+    decode_read_alarm,
     decode_temperature,
     encode_clock,
     encode_display_unit,
+    encode_get_status,
     encode_hub_alarm,
     encode_opening,
     encode_probe_config,
+    encode_read_alarm,
     encode_read_identity,
     encode_silence_alarm,
 )
@@ -62,7 +68,7 @@ class ProbeState:
 
     index: int
     temperature: float | None  # always Celsius
-    config: ProbeConfig | None  # None until the library can vouch for it
+    config: ProbeConfig | None  # None until read_probe_config() has read it back
 
 
 @dataclass(frozen=True)
@@ -115,8 +121,11 @@ class ThermoProTP25:
         self._ble_device = ble_device
         self._reconnect_interval = reconnect_interval
         self._connect_lock = asyncio.Lock()
+        self._read_lock = asyncio.Lock()
         self._client: BleakClientWithServiceCache | None = None
         self._state: TP25State | None = None
+        self._probe_configs: dict[int, ProbeConfig] = {}
+        self._status: StatusInfo | None = None
         self._expected_disconnect = False
         self._ever_connected = False
         self._stopped = False
@@ -129,6 +138,11 @@ class ThermoProTP25:
         self._disconnected_callbacks: set[Callable[[], None]] = set()
         #: Command echo waiters, keyed by opcode.
         self._echo_events: dict[int, asyncio.Event] = {}
+        #: Decoded-reply waiters for 0x24/0x26, keyed by opcode. Unlike an echo, a reply
+        #: must have the right payload before it satisfies a read.
+        self._reply_waiters: dict[
+            int, tuple[asyncio.Future[object], Callable[[bytes], object]]
+        ] = {}
 
     # -- properties ---------------------------------------------------------
 
@@ -289,6 +303,19 @@ class ThermoProTP25:
         if not raw:
             return
 
+        # Reads need a decoded reply, not just an echo of the opcode: the hub answers
+        # 0x24/0x26 with real payloads and an echo-shaped frame can share the opcode.
+        waiter = self._reply_waiters.get(raw[0])
+        if waiter is not None:
+            future, decoder = waiter
+            if not future.done():
+                try:
+                    value = decoder(raw)
+                except (ProtocolError, ValueError):
+                    pass
+                else:
+                    future.set_result(value)
+
         # A command's echo is identified by its opcode byte alone -- it carries no
         # payload worth decoding, and the fake radio's echoes are deliberately not
         # checksum-valid. Satisfy any waiter before the checksum-validated decode below.
@@ -301,14 +328,21 @@ class ThermoProTP25:
                 frame = decode_temperature(raw)
             except ProtocolError:
                 return
-            state = self._build_state(frame)
-            self._state = state
-            for callback in list(self._callbacks):
-                callback(state)
+            self._publish_state(self._build_state(frame))
+
+    def _publish_state(self, state: TP25State) -> None:
+        """Store and hand out one immutable state to every subscriber."""
+        self._state = state
+        for callback in list(self._callbacks):
+            callback(state)
 
     def _build_state(self, frame: TemperatureFrame) -> TP25State:
         probes = tuple(
-            ProbeState(index=idx, temperature=temp, config=None)
+            ProbeState(
+                index=idx,
+                temperature=temp,
+                config=self._probe_configs.get(idx),
+            )
             for idx, temp in enumerate(frame.probes, start=1)
         )
         return TP25State(
@@ -316,7 +350,9 @@ class ThermoProTP25:
             battery=frame.battery_percent,
             unit=frame.unit,
             # The stream carries no hub-alarm-mute bit; get_status() populates this.
-            alarm_enabled=None,
+            alarm_enabled=(
+                self._status.beeper_enabled if self._status is not None else None
+            ),
             # The stream carries no per-probe attribution; this means "something is
             # sounding" and is None only before the first frame.
             alarm_ringing=frame.alarm_ringing,
@@ -342,6 +378,68 @@ class ThermoProTP25:
                 ) from None
         finally:
             self._echo_events.pop(opcode, None)
+
+    async def _write_and_await_reply(
+        self, frame: bytes, decoder: Callable[[bytes], object]
+    ) -> object:
+        """Write a read command and wait for a frame ``decoder`` can understand."""
+        client = self._client
+        if client is None or not client.is_connected:
+            raise TP25CommandError("not connected")
+        opcode = frame[0]
+        future: asyncio.Future[object] = asyncio.get_running_loop().create_future()
+        self._reply_waiters[opcode] = (future, decoder)
+        try:
+            await client.write_gatt_char(CMD_CHAR_UUID, frame, response=False)
+            try:
+                return await asyncio.wait_for(future, COMMAND_TIMEOUT)
+            except TimeoutError:
+                raise TP25CommandError(
+                    f"no reply for opcode 0x{opcode:02x}"
+                ) from None
+        finally:
+            self._reply_waiters.pop(opcode, None)
+
+    async def read_probe_config(self, index: int) -> ProbeConfig:
+        """Read probe ``index`` (1-based) and cache the hub's stored profile."""
+        # Encode first: an invalid index is a protocol error, not a command timeout.
+        frame = encode_read_alarm(index)
+
+        def accept(raw: bytes) -> object:
+            reply_index, config = decode_read_alarm(raw)
+            if reply_index != index:
+                raise ProtocolError(
+                    f"reply for probe {reply_index} is not a reply for probe {index}"
+                )
+            return config
+
+        async with self._read_lock:
+            config = cast(
+                ProbeConfig, await self._write_and_await_reply(frame, accept)
+            )
+            self._probe_configs[index] = config
+            if self._state is not None:
+                probes = tuple(
+                    replace(probe, config=self._probe_configs.get(probe.index))
+                    for probe in self._state.probes
+                )
+                self._publish_state(replace(self._state, probes=probes))
+            return config
+
+    async def get_status(self) -> StatusInfo:
+        """Read the hub's unit, beeper, battery and unresolved status bytes."""
+        frame = encode_get_status()
+        async with self._read_lock:
+            status = cast(
+                StatusInfo,
+                await self._write_and_await_reply(frame, decode_get_status),
+            )
+            self._status = status
+            if self._state is not None:
+                self._publish_state(
+                    replace(self._state, alarm_enabled=status.beeper_enabled)
+                )
+            return status
 
     async def set_probe_config(self, index: int, config: ProbeConfig) -> None:
         """Set probe ``index`` (1-based) to a whole profile, awaiting its echo."""
