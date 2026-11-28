@@ -232,12 +232,12 @@ The two-hour offset cannot be split from this capture alone: either the epoch is
 with a screen would want, and is what `encode_clock` implements. Nothing in this library
 depends on the answer.
 
-**This makes `constants.py` wrong today.** `HANDSHAKE_COMMANDS` replays a frozen
-`28040b43f60373`, which is the clock reading 2025-12-26 — every connection sets the hub's
-clock to a fixed moment in the past. Not a temperature bug, so nothing visible fails, but
-it is a blind replay that is now explained and should become `encode_clock(datetime.now())`
-when [ticket #8](https://github.com/kwood1992/thermopro-tp25-ble/issues/8) rewrites the
-lifecycle.
+The old `constants.py` replay was wrong: `HANDSHAKE_COMMANDS` contained a frozen
+`28040b43f60373`, the clock reading 2025-12-26, so every connection set the hub's clock to
+a fixed moment in the past. That was fixed by
+[#8](https://github.com/kwood1992/thermopro-tp25-ble/issues/8): the client now writes
+`encode_clock(datetime.now())` on every connect and no longer owns display-unit or probe
+configuration.
 
 ---
 
@@ -405,9 +405,10 @@ handshake".
 
 Prior art settles it. Without the handshake the device "stays idle, does not refresh
 temperatures, and automatically disconnects after 15–20 seconds"; with it, the stream
-runs indefinitely with no polling. Steps 2 and 5–6 are ours to keep. Step 4, the clock,
-is optional — two shipping implementations never send it — but sending a *correct* one
-costs nothing, which is more than can be said for the frozen one we send today.
+runs indefinitely with no polling. Our client keeps steps 2 and 4: the opening frame and
+a current clock. Steps 5–6 are consumer-owned re-pushes, driven by the connected callback
+rather than hard-coded in the handshake. The clock is optional — two shipping
+implementations never send it — but sending a correct one costs nothing.
 
 ---
 

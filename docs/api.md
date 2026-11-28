@@ -3,9 +3,11 @@
 The agreed contract for `thermopro_tp25_ble`, settled in
 [Settle the library's public API surface](https://github.com/kwood1992/thermopro-tp25-ble/issues/3).
 
-**This is the implemented contract.** The lifecycle rewrite landed in
+**This is the implemented contract.** The lifecycle rewrite shipped in
 [Rewrite the connection lifecycle to the HA contract](https://github.com/kwood1992/thermopro-tp25-ble/issues/8),
-on the `client/ha-contract` branch.
+and the read-back API in
+[#18](https://github.com/kwood1992/thermopro-tp25-ble/issues/18). The current package
+version is `0.3.0a1`, a development pre-release.
 
 The reference pair throughout is [`ld2410-ble`](https://github.com/930913/ld2410-ble)
 and Home Assistant's `ld2410_ble` integration: the library owns the connection and
@@ -145,7 +147,8 @@ interval later.
 
 `battery` is the hub's battery level, 0–100, read from the temperature stream's first
 byte (`battery_percent`). Corroborated by the `0x26` status byte and by the value moving
-between captures, but not yet confirmed by a controlled discharge — see ticket #14.
+between captures, but not yet confirmed by a controlled discharge — see
+[#19](https://github.com/kwood1992/thermopro-tp25-ble/issues/19).
 
 ### Exceptions
 
@@ -256,11 +259,12 @@ hub.register_disconnected_callback(self._handle_gone)  # -> self.connected = Fal
 #### The connected callback
 
 `register_connected_callback` fires after every successful connect and handshake,
-including reconnects. It exists because the library is **stateless about device
-configuration**: it does not remember settings and does not replay them.
+including reconnects. It exists because the library does not **own or re-push** device
+configuration: it caches what it has read for published state, but settings such as the
+display unit and probe profiles belong to the consumer.
 
 That is the hook for re-pushing anything the consumer considers its own source of
-truth — starting with the display unit, and later probe configs:
+truth, such as the display unit and probe configs:
 
 ```python
 def _on_connect(self) -> None:
@@ -311,7 +315,8 @@ contract:
   `AMBIENT` spends both; `MEAT`'s spare slot is stored but inert (confirmed live in
   [ticket #9](https://github.com/kwood1992/thermopro-tp25-ble/issues/9)), so
   `encode_probe_config` raises `NotImplementedError` rather than writing a frame that
-  quietly ignores it. A pre-alarm needs the two-stage scheme or `AMBIENT`'s band.
+  quietly ignores it. A pre-alarm needs a two-stage rewrite or `AMBIENT`'s band; that
+  choice is deferred to the probe-3 hardware test in HACS #53.
 * **The echo confirms the probe and mode only** — not the thresholds. Awaiting it
   proves the hub parsed the write, which is what this contract claims; it does not prove
   what the hub stored.
@@ -350,44 +355,37 @@ Home Assistant, not the library, owns the desired display unit:
   stream, `TP25State.unit` follows it, and HA persists the change rather than reverting
   it on the next reconnect.
 
-Consequently the handshake must not hard-code a unit. The current
-`HANDSHAKE_COMMANDS` entry `20010c2d` (force Celsius) would stomp the user's setting on
-every reconnect and has to go.
+Consequently the handshake does not hard-code a unit: it syncs the clock from local time
+and leaves the display unit alone. The old `HANDSHAKE_COMMANDS` entry `20010c2d` (force
+Celsius) would have stomped the user's setting on every reconnect.
 
 Consumers report readings in Celsius — in Home Assistant, `native_unit_of_measurement`
-is `UnitOfTemperature.CELSIUS`, fixed, and HA's own unit system handles display
-conversion. It does **not** need to be a property tracking `state.unit`, which is what
-this document previously said. The hub's display unit becomes a `select` entity in its
-own right rather than a modifier on every temperature.
+is `UnitOfTemperature.CELSIUS`, fixed, and HA's unit system converts temperature sensor
+states for display. It does **not** need to be a property tracking `state.unit`, which is
+what this document previously said. The hub's display unit becomes a `select` entity in
+its own right rather than a modifier on every temperature.
 
 ---
 
-## Consumer checklist
+## Consumer integration
 
-What `thermopro-tp25-hacs` must change against this contract:
+`thermopro-tp25-hacs` implements this contract as follows:
 
-1. `connection.remove_callback(coordinator.unsub)` → `coordinator.unsub()`. This raises
-   `AttributeError` on unload today.
-2. Construct from a device: `bluetooth.async_ble_device_from_address(hass, address,
-   connectable=True)`, with `close_stale_connections_by_address()` at setup. The bare
-   `bluetooth.async_get_scanner(hass)` call goes.
-3. `connect()` / `disconnect()` → `initialise()` / `stop()`.
-4. Add `bluetooth.async_register_callback` pushing `set_ble_device()`.
-5. Coordinator becomes a push-only `DataUpdateCoordinator[TP25State]`. `_async_update_data`
-   and the `dict` payload are deleted — they are the source of the current bug where
-   `probes` holds `ProbeInfo` objects from polling and `ProbeReading` objects from push.
-   `connected` becomes a coordinator attribute driven by the callbacks; the connected
-   callback re-pushes the display unit.
-6. `sensor.py` builds entities from `range(1, NUM_PROBES + 1)` rather than from
-   coordinator data; `available` reads `coordinator.connected`;
-   `native_unit_of_measurement` tracks `state.unit`.
-7. **Breaking:** unique_ids move from `{address}_probe_0..3` to `{address}_probe_1..4`,
-   orphaning existing entities. Needs `async_migrate_entry` or a deliberate pre-1.0
-   break.
-8. Bump the pin; both repos ship a coordinated `0.2.0`.
+1. It constructs the hub from `bluetooth.async_ble_device_from_address(hass, address,
+   connectable=True)`, closes stale connections at setup, and refreshes the `BLEDevice`
+   from HA's Bluetooth callback.
+2. It uses `initialise()` / `stop()` and unsubscribes all three callbacks on unload.
+3. The coordinator is push-only over `TP25State`; connection state comes from the
+   connected/disconnected callbacks, with `None` meaning "never connected".
+4. Entities are built statically from `range(1, NUM_PROBES + 1)` with 1-based unique IDs.
+   The break from the old 0-based IDs was deliberate; no `async_migrate_entry` was added.
+5. Sensor primitives are fixed to Celsius. HA converts temperature sensor states to the
+   user's configured unit system; the TP25 display unit is a separate cosmetic select.
+6. On connect the integration reads all four `0x24` profiles and `0x26` status. With an
+   empty options store the hub is authoritative; once options are saved HA re-pushes its
+   desired settings and reads them back to confirm.
+7. It pins `thermopro-tp25-ble==0.3.0a1` while the map's remaining work lands. A stable
+   release waits until every ticket on the map is complete.
 
-The library gains a `bleak-retry-connector` dependency to satisfy the connection rules.
-
-`ProbeInfo` and `BatteryInfo` are **removed**. They held a back-reference to the hub and
-served only as entity identity, which the consumer now composes itself from `address`
-and the probe index.
+`ProbeInfo` and `BatteryInfo` are gone: the consumer composes entity identity from
+`address` and the probe index.

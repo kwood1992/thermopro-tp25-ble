@@ -22,11 +22,9 @@ opcode | length | payload (length bytes) | checksum
 `checksum` is the sum of all preceding bytes modulo 256. Verified against all 59 writes
 and all 639 notifications in the captures — every opcode, both captures, no exceptions.
 
-`docs/testing.md` records this as *two* rules — "commands checksum their last byte",
-"temperature frames checksum at `[-3]`". They are one rule seen from two ends. A `0x30`
-temperature frame declares `length = 0x0f`, which puts its checksum at index 17 of a
-20-byte notification, which is `[-3]`. **Byte 1, not the length of the buffer, says
-where the message ends.**
+`docs/testing.md` records the universal framing rule. A `0x30` temperature frame
+declares `length = 0x0f`, which puts its checksum at index 17 of a 20-byte notification,
+which is `[-3]`. **Byte 1, not the length of the buffer, says where the message ends.**
 
 ### Notifications are padded with residue, and the residue is not data
 
@@ -87,9 +85,9 @@ ThermoPro's preset catalogue (ruled out of scope on the map).
 
 ### The threshold slots
 
-Both slots are two-byte **packed BCD in tenths of a degree**, in whatever unit the hub
-is currently displaying — the same encoding the `0x30` temperature stream uses. `ffff`
-is the "unset" sentinel, exactly as it is for an empty probe port.
+Both slots are two-byte **packed BCD in tenths of a degree Celsius**, regardless of the
+hub's cosmetic display unit — the same encoding the `0x30` temperature stream uses.
+`ffff` is the "unset" sentinel, exactly as it is for an empty probe port.
 
 | Mode | Slot A | Slot B |
 | --- | --- | --- |
@@ -136,7 +134,7 @@ Probe 1 then warms:
 
 The hub raises its alarm on precisely the frame that first reads 33.0, having stayed
 quiet at 31.1. No other reading of `03 30 00 00` puts the alarm there. So: BCD, tenths,
-display unit, and the `MEAT` alarm fires at **≥ target**.
+Celsius, and the `MEAT` alarm fires at **≥ target**.
 
 (The alarm flag is byte 4 of the `0x30` frame. Naming it properly belongs to
 [Decode the device-level commands and notification types](https://github.com/kwood1992/thermopro-tp25-ble/issues/6);
@@ -180,21 +178,22 @@ encode_probe_config(1, ProbeConfig(ProbeMode.MEAT, target=63.0))
 
 ## What this does not settle
 
-**The pre-alarm has no slot.** The frame carries exactly two thresholds and both are
-spoken for in `AMBIENT` mode. `ProbeConfig.pre_alarm` therefore cannot be encoded, and
-`encode_probe_config` raises rather than dropping it silently — a config the caller
+**The pre-alarm has no working slot.** The frame carries exactly two thresholds and both
+are spoken for in `AMBIENT` mode. `ProbeConfig.pre_alarm` therefore cannot be encoded,
+and `encode_probe_config` raises rather than dropping it silently — a config the caller
 asked for that the hub never receives is the worst possible failure for the headline
-feature. The only spare capacity in the frame is `MEAT`'s slot B, which is `0000` in
-every capture. Whether the hub treats a non-zero value there as a low bound (and so as a
-pre-alarm) is a one-write hardware experiment, and it is the crux of
-[Find out whether a probe can hold a target alarm and a pre-alarm at once](https://github.com/kwood1992/thermopro-tp25-ble/issues/9).
+feature. The spare `MEAT` slot B is stored but inert: [#9](https://github.com/kwood1992/thermopro-tp25-ble/issues/9)
+wrote a non-zero value there and confirmed the hub ignored it in both directions. A
+pre-alarm therefore needs either a two-stage rewrite or `AMBIENT`'s band; that choice is
+deferred to a probe-3 hardware test in HACS #53.
 
 **The `AMBIENT` low bound is off by 0.3.** The app wrote a 29.9 low bound and the hub
 alarmed while falling through 30.2 — then went quiet again at 30.1 and settled at 30.0
 without ever reaching 29.9. The slot is unambiguously BCD tenths like every other
 temperature in the protocol, but the comparison the hub applies to it is not simply
-"≤ low". One observation is not enough to characterise it, and `AMBIENT` is not on the
-path to the headline feature, so this is recorded rather than resolved.
+"≤ low". One observation is not enough to characterise it; it is tracked by
+[#11](https://github.com/kwood1992/thermopro-tp25-ble/issues/11) and matters if the
+deferred pre-alarm scheme uses `AMBIENT`'s band.
 
 **Whether the mode byte has structure.** `0x00`, `0x0a` and `0x82` are the only values
 observed. Bit 7 distinguishing ambient from meat is a plausible reading with a sample
