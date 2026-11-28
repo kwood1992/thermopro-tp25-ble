@@ -102,6 +102,7 @@ class TP25State:
     battery: int | None
     unit: TemperatureUnit | None
     alarm_enabled: bool | None
+    alarm_ringing: bool | None
 ```
 
 The whole device at a moment, handed out as one immutable object.
@@ -112,6 +113,12 @@ The whole device at a moment, handed out as one immutable object.
 `unit` and `alarm_enabled` are on the state, not just settable, because a user can
 change both with the buttons on the hub. Consumers must be able to follow the device
 rather than fight it.
+
+`alarm_ringing` comes from the `0x30` stream and means *something is sounding*. It is
+`None` before the first frame and otherwise follows the stream's alarm bit. The hub has
+no alarm event and the bit is not attributed to a probe; you cannot infer which probe
+crossed a threshold from it. Silencing the alarm clears the bit about one stream
+interval later.
 
 `battery` is the hub's battery level, 0–100, read from the temperature stream's first
 byte (`battery_percent`). Corroborated by the `0x26` status byte and by the value moving
@@ -245,6 +252,7 @@ def _on_connect(self) -> None:
 async def set_probe_config(index: int, config: ProbeConfig) -> None   # index 1..4
 async def set_display_unit(unit: TemperatureUnit) -> None
 async def set_alarm_enabled(enabled: bool) -> None
+async def silence_alarm() -> None
 ```
 
 Every command **awaits its echo**. Writes go out as write-without-response, so the echo
@@ -272,8 +280,10 @@ contract:
   proves the hub parsed the write, which is what this contract claims; it does not prove
   what the hub stored.
 
-`set_display_unit` and `set_alarm_enabled` have known opcodes, encoded by
-`thermopro_tp25_ble.protocol` (`encode_display_unit`, `encode_hub_alarm`).
+`set_display_unit`, `set_alarm_enabled` and `silence_alarm` have known opcodes, encoded
+by `thermopro_tp25_ble.protocol` (`encode_display_unit`, `encode_hub_alarm`,
+`encode_silence_alarm`). `set_alarm_enabled` mutes the hub's buzzer; `silence_alarm`
+clears an alarm that is already sounding. They are not the same operation.
 
 ---
 
