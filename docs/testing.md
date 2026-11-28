@@ -25,8 +25,12 @@ Hardware-marked tests are deselected by default (`addopts = ["-m", "not hardware
 | `tests/fixtures/gatt-timeline.csv` | The full capture timeline, copied from `docs/protocol/` |
 | `tests/test_decode.py` | Wire-format facts that are settled today |
 | `tests/test_probe_config.py` | The `0x23` family and the universal frame layout (#5) |
-| `tests/test_decode_contract.py` | Decode behaviour ticket #8 must deliver |
-| `tests/test_lifecycle.py` | The connection lifecycle contract — acceptance criteria for #8 |
+| `tests/test_decode_contract.py` | Decoder contract for the settled wire format |
+| `tests/test_commands.py` | Device-level commands, captured frames and an independent hub capture |
+| `tests/test_lifecycle.py` | The shipped connection lifecycle contract (#8) |
+| `tests/test_readback.py` | Decoding the live-only `0x24`/`0x26` replies |
+| `tests/test_readback_api.py` | Client read-back, caching and published state |
+| `tests/test_alarm_api.py` | The `0x30` alarm flag and the `0x27` silence command |
 
 ## How the BLE layer is faked
 
@@ -48,16 +52,19 @@ direction as the library: the suite would go green while the hub misbehaved.
 
 ## What CI cannot cover
 
-**Battery encoding.** Unknown, and no route to knowing it without a bench PSU to vary
-the voltage. `decode_packet` used to return `data[-3]`, which the checksum analysis
-shows is the temperature frame's *checksum byte* — it varies with the payload, which is
-exactly why it looked like a plausible fluctuating reading. The library reports `None`,
-and `test_battery_is_none_until_someone_decodes_it` pins that. That test fails the day
-someone decodes battery for real, which is the right moment to be interrupted.
+**Battery confirmation.** The first byte of `0x30` is the **corroborated** 0–100 battery
+level: it agrees with the `0x26` status byte, moved 92 → 91 between captures, and a
+second independent hub reports the same value. It is not a controlled-discharge proof;
+[#19](https://github.com/kwood1992/thermopro-tp25-ble/issues/19) tracks that bench test.
+`decode_packet` used to return `data[-3]`, which the checksum analysis shows is the
+temperature frame's *checksum byte* — it varies with the payload, which is exactly why
+it looked like a plausible fluctuating reading.
 
-**Alarm coexistence.** Whether a probe can hold a target alarm and a pre-alarm at the
-same time is a property of the firmware. Tracked by
-[#9](https://github.com/kwood1992/thermopro-tp25-ble/issues/9).
+**Pre-alarm coexistence.** Settled by
+[#9](https://github.com/kwood1992/thermopro-tp25-ble/issues/9): a `MEAT` profile's spare
+slot is stored but inert, so a target and a pre-alarm cannot coexist in one profile.
+`ProbeConfig.pre_alarm` raises rather than writing a frame that silently drops it. The
+replacement scheme is deferred to a probe-3 hardware test tracked in HACS #53.
 
 **Radio behaviour.** Real timing, real disconnections, real interference, whether the
 hub tolerates our handshake ordering. The fake answers instantly and never lies about
@@ -65,24 +72,21 @@ being connected.
 
 **Whether our reading of the wire format is correct at all.** The golden fixtures are
 regression detectors, not correctness proofs — see the header comment in
-`tests/fixtures/frames.py`. There is no independent ground truth for what the hub was
-displaying when the captures were taken.
+`tests/fixtures/frames.py`. A second, independent capture of another hub was checked
+directly and decodes with the same rules, which retires the per-phone-token risk but is
+still not a controlled experiment.
 
-With one exception, added by
+The **target temperature** encoding has device ground truth, added by
 [Decode the probe-configuration command family](https://github.com/kwood1992/thermopro-tp25-ble/issues/5):
-the **target temperature** encoding is proved rather than assumed. The app wrote a
-target our decoder reads as 33.0, and the hub raised its alarm on precisely the frame
-that first read 33.0 — the device itself witnessing that the bytes mean what we say
-they mean. `test_target_temperature_is_confirmed_by_the_hubs_own_alarm` pins it. That
-argument extends to every BCD temperature in the protocol, since they share an encoding.
+the app wrote a target our decoder reads as 33.0, and the hub raised its alarm on
+precisely the frame that first read 33.0. That argument extends to every BCD temperature
+in the protocol, since they share an encoding.
 
 ## Hardware tests
 
-Genuine device checks carry `@pytest.mark.hardware` and never run in CI:
-
-```bash
-uv run pytest -m hardware
-```
-
-Expect these to bit-rot — code CI never executes always does. Keep them few, and treat
-them as documentation that happens to be executable.
+There are currently no `@pytest.mark.hardware` tests in the repository; the marker is
+reserved for genuine device checks and is deselected in CI. Live `0x24`/`0x26` probing,
+the ambient-band experiment and the controlled battery discharge are tracked on the
+[map](https://github.com/kwood1992/thermopro-tp25-ble/issues/1) and recorded there when
+performed. If executable hardware tests are added, keep them few and expect them to
+bit-rot — code CI never executes always does.

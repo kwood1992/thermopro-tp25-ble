@@ -9,15 +9,31 @@ Thermopro TP25 BLE Library
 
 Shoutout to https://martys.blog/posts/thermopro-3-raw-data for useful information on decoding probe temperature readings!
 
-## Known Issues
-* Battery level is nowhere near right.
-    * If someone has this thermometer, lab bench power supply and grabs the device raw data that'll be most helpful
+## Known limitations
 
-## Future Releases
-* Set the probes type (e.g.: ambient or food internal temp)
-* Set the ambient low and high thresholds
-* Set the food internal temp goal
-* Silence the hub alarm
+- The temperature stream's first byte is a **corroborated** 0–100 battery level: it
+  agrees with the `0x26` status byte and moved 92 → 91 between captures. It has not been
+  confirmed by a controlled discharge; see
+  [#19](https://github.com/kwood1992/thermopro-tp25-ble/issues/19).
+- The `AMBIENT` low-bound comparison is not fully characterised. Writes are Celsius, but
+  the app appears to write one tenth below the entered value; see
+  [#11](https://github.com/kwood1992/thermopro-tp25-ble/issues/11).
+- A probe cannot store a target alarm and a pre-alarm together. `MEAT`'s spare slot is
+  stored but inert, and `ProbeConfig.pre_alarm` raises rather than being silently
+  dropped; see [#9](https://github.com/kwood1992/thermopro-tp25-ble/issues/9).
+
+## Implemented
+
+Probe modes and thresholds, whole-profile `0x23` writes, `0x24`/`0x26` read-back, hub
+buzzer mute, alarm silencing, the `0x30` alarm flag, cosmetic C/F display setting,
+self-healing connections and clock sync from local time on every connect are all in the
+library. See [`docs/api.md`](docs/api.md) for the public contract and
+[`docs/protocol/`](docs/protocol/) for the wire format.
+
+The current release is `0.3.0a1`, a development pre-release. A stable release waits until
+every open ticket on the
+[map](https://github.com/kwood1992/thermopro-tp25-ble/issues/1) is implemented and
+merged.
 
 ## Installation
 
@@ -27,7 +43,8 @@ pip install thermopro-tp25-ble
 ```
 ## Usage
 
-Usage instructions go here.
+See [`docs/api.md`](docs/api.md) for construction, lifecycle, callbacks, commands and the
+temperature-unit contract.
 
 ## Development
 
