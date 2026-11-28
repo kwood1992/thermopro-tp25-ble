@@ -26,18 +26,8 @@ from thermopro_tp25_ble.protocol import (
     encode_read_alarm,
 )
 
-# The four 0x24 replies read back from the live device (2026-11-28), before any write:
-# probe 1 NONE, probe 2 MEAT 95.0, probe 3 NONE, probe 4 NONE.
-READ_ALARM_REPLIES = {
-    1: ("24060100ffffffff27", ProbeConfig(mode=ProbeMode.NONE)),
-    2: ("2406020a095000008f", ProbeConfig(mode=ProbeMode.MEAT, target=95.0, low=0.0)),
-    3: ("24060300ffffffff29", ProbeConfig(mode=ProbeMode.NONE)),
-    4: ("24060400ffffffff2a", ProbeConfig(mode=ProbeMode.NONE)),
-}
-
-# The 0x26 reply from the live device: unit Celsius, beeper enabled, battery 91,
-# two unexplained trailing bytes.
-GET_STATUS_REPLY = "26050c0c5b030fb0"
+# Pinned live replies, shared with the client-level read API tests.
+from .fixtures.readback import GET_STATUS_REPLY, READ_ALARM_REPLIES
 
 
 def _decode_read_alarm(hexstr: str) -> tuple[int, ProbeConfig]:

@@ -64,18 +64,38 @@ that changes one field in isolation, so the library does not pretend one exists.
 Changing a single setting is therefore read-modify-write by the caller:
 
 ```python
-current = hub.state.probes[0].config
+current = await hub.read_probe_config(1)
 await hub.set_probe_config(1, replace(current, target=63.0))
 ```
 
 This keeps the question of *what the current config actually is* visible at the call
 site rather than buried inside a merge. The device retains its config and `0x24` reads
-it back, so a trustworthy current config is obtainable
+it back — settled by
 [Find out whether the device retains config or the app re-pushes it](https://github.com/kwood1992/thermopro-tp25-ble/issues/7)
-— the library just does not read it as part of the streaming path yet.
+and exposed by `read_probe_config()` in
+[Add 0x24/0x26 read-back and status client API](https://github.com/kwood1992/thermopro-tp25-ble/issues/18).
+The read does not happen as part of the streaming path; the caller decides when to
+reconcile.
 
 Per-field convenience setters (`set_probe_target(...)`) remain a purely additive
-change once that ticket settles.
+change.
+
+### `StatusInfo`
+
+```python
+@dataclass(frozen=True)
+class StatusInfo:
+    unit: TemperatureUnit
+    beeper_enabled: bool
+    battery: int
+    unknown: bytes
+```
+
+The typed reply from `get_status()` (`0x26`), exported at package level. `beeper_enabled`
+is the hub's buzzer setting — the same value `set_alarm_enabled()` writes — and is
+copied to `TP25State.alarm_enabled`. `unit` is the display unit; `battery` agrees with
+the stream but the state keeps using the fresher stream value. The two `unknown` bytes
+are returned verbatim and have no documented meaning yet.
 
 ### `ProbeState`
 
@@ -84,14 +104,16 @@ change once that ticket settles.
 class ProbeState:
     index: int                   # 1..4
     temperature: float | None    # always Celsius -- see Temperature units
-    config: ProbeConfig | None   # None while unknown
+    config: ProbeConfig | None   # None until read_probe_config() has read it back
 ```
 
 Probes are **1-based**, matching the wire format (`2306` **`01`**`...`) and the hub's own
 "Probe 1" labelling. The library converts to and from list positions internally;
 `state.probes[i].index == i + 1`.
 
-`config` is `None` until the library has a config it can vouch for.
+`config` is `None` until `read_probe_config()` has read that probe's stored profile back
+from the hub. Once cached, it survives reconnects and is included in later published
+states.
 
 ### `TP25State`
 
@@ -110,9 +132,10 @@ The whole device at a moment, handed out as one immutable object.
 `TP25State` deliberately carries **no `connected` field** — see
 [Connection status](#connection-status).
 
-`unit` and `alarm_enabled` are on the state, not just settable, because a user can
-change both with the buttons on the hub. Consumers must be able to follow the device
-rather than fight it.
+`unit` follows the `0x30` stream. `alarm_enabled` is populated by `get_status()` from the
+`0x26` beeper byte, not by the stream; it is `None` until that read has happened. Both
+are on the state, not just settable, because a user can change them with the buttons on
+the hub. Consumers must be able to follow the device rather than fight it.
 
 `alarm_ringing` comes from the `0x30` stream and means *something is sounding*. It is
 `None` before the first frame and otherwise follows the stream's alarm bit. The hub has
@@ -253,18 +276,31 @@ async def set_probe_config(index: int, config: ProbeConfig) -> None   # index 1.
 async def set_display_unit(unit: TemperatureUnit) -> None
 async def set_alarm_enabled(enabled: bool) -> None
 async def silence_alarm() -> None
+
+async def read_probe_config(index: int) -> ProbeConfig    # index 1..4
+async def get_status() -> StatusInfo
 ```
 
-Every command **awaits its echo**. Writes go out as write-without-response, so the echo
+Every write **awaits its echo**. Writes go out as write-without-response, so the echo
 notification is the only acknowledgement the device offers — and it is reliable: the
 capture analysis in
 [Extract an annotated GATT timeline from the captures](https://github.com/kwood1992/thermopro-tp25-ble/issues/2)
 found every command drawing exactly one echo sharing its opcode byte.
 
-A command that draws no echo within the timeout raises `TP25CommandError`. Without
-this, a dropped write is indistinguishable from a successful one — which matters most
-on reconnect, where a silently failed re-push would leave the hub misconfigured with
+A write that draws no echo within the timeout raises `TP25CommandError`. Without this,
+a dropped write is indistinguishable from a successful one — which matters most on
+reconnect, where a silently failed re-push would leave the hub misconfigured with
 nothing to show for it.
+
+The two reads are different. `0x24` and `0x26` answer with real payloads, so they wait
+for a frame the protocol decoder accepts rather than for any notification with the
+matching opcode. An echo-shaped frame with the right opcode is ignored. Both methods
+return the typed value **and** cache it: probe profiles become `ProbeState.config`, and
+the status beeper becomes `TP25State.alarm_enabled`. If a temperature frame has already
+produced a state, the cached value is published through the normal state callback;
+before the first frame no placeholder state is emitted. A missing or undecodable reply
+raises `TP25CommandError`. Reads are serialised so a caller can safely issue several
+concurrently.
 
 Payload encoding for `set_probe_config` is decoded and implemented in
 `thermopro_tp25_ble/protocol.py` — see
